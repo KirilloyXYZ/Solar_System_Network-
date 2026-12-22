@@ -81,7 +81,7 @@ void GuiApp::Jobs()
         ui::TextColored(Tint(ok && !late ? Green : late || r.expired ? Red : Muted),
                         "№%llu   %s   /   %s",(unsigned long long)r.request.id,KindName(r.request.science),status);
         if (ok) ui::Text("%.1f с    %zu Б",r.delivered-r.request.created,r.bytes);
-        else if (n.graph.ContainsVertex(r.request.client)) for (auto& a:n.Get(r.request.client).inbox)
+        else if (n.Topology().ContainsVertex(r.request.client)) for (auto& a:n.Get(r.request.client).inbox)
             if (a.request.id==r.request.id && a.received.GetLength())
                 ui::ProgressBar(float(a.count)/a.received.GetLength(),{-1,10});
     }
@@ -97,7 +97,7 @@ void GuiApp::Jobs()
             std::string data(std::size_t(size),'\0');
             std::ifstream file(*path,std::ios::binary);
             if (!file.read(data.data(),std::streamsize(size))) throw std::runtime_error("Ошибка чтения");
-            sim->protocol.Import(st,path->filename().string(),std::move(data));
+            sim->ImportFile(selected,path->filename().string(),std::move(data));
         }
     };
     for (auto& f:s.files)
@@ -123,59 +123,67 @@ void GuiApp::Stations()
     Heading("Станции");
     PickStation("Станция",selected);
     auto& s=n.Get(selected);
-    ui::Text("%s   /   №%d",n.world.Name(s.site.body).c_str(),s.id);
+    ui::Text("%s   /   №%d",n.Environment().Name(s.site.body).c_str(),s.id);
     ui::ProgressBar(float(s.charge/s.capacity),{-1,14});
     ui::Text("Заряд %.1f кДж    Выработка %.1f Вт",s.charge/1000,n.Generation(s.id,sim->now));
     ui::Text("Свободно %zu КиБ    Заданий %zu",s.Free()/1024,s.queue.GetLength());
     ui::BeginDisabled(bool(sim->active));
-    bool edited=ui::Checkbox("Включена",&s.enabled);
-    ui::SameLine(); edited|=ui::Checkbox("Ретрансляция",&s.relay);
-    edited|=ui::Checkbox("Научные приборы",&s.science);
+    StationSettings settings=s;
+    bool edited=ui::Checkbox("Включена",&settings.enabled);
+    ui::SameLine(); edited|=ui::Checkbox("Ретрансляция",&settings.relay);
+    edited|=ui::Checkbox("Научные приборы",&settings.science);
     if (ui::CollapsingHeader("Питание и память"))
     {
-        edited|=Number("Ёмкость, Дж",s.capacity,1,1e9,1000);
-        s.charge=std::min(s.charge,s.capacity);
-        edited|=Number("Заряд, Дж",s.charge,0,s.capacity,1000);
-        edited|=Number("Предел, Вт",s.peak,0,1e6,10);
-        edited|=Number("Нагрузка, Вт",s.base,0,1e5);
-        edited|=Number("Источник, Вт",s.independent,0,1e5);
-        edited|=Number("Панели, м²",s.area,0,1e4,.1);
-        edited|=Number("КПД",s.efficiency,0,1,.01);
-        int kb=int(s.memory/1024);
+        edited|=Number("Ёмкость, Дж",settings.capacity,1,1e9,1000);
+        settings.charge=std::min(settings.charge,settings.capacity);
+        edited|=Number("Заряд, Дж",settings.charge,0,settings.capacity,1000);
+        edited|=Number("Предел, Вт",settings.peak,0,1e6,10);
+        edited|=Number("Нагрузка, Вт",settings.base,0,1e5);
+        edited|=Number("Источник, Вт",settings.independent,0,1e5);
+        edited|=Number("Панели, м²",settings.area,0,1e4,.1);
+        edited|=Number("КПД",settings.efficiency,0,1,.01);
+        int kb=int(settings.memory/1024);
         if (ui::InputInt("Память, КиБ",&kb))
         {
-            s.memory=std::max(s.Used(),std::size_t(std::clamp(kb,1,1048576))*1024);
+            settings.memory=std::max(s.Used(),std::size_t(std::clamp(kb,1,1048576))*1024);
             edited=true;
         }
     }
     if (ui::CollapsingHeader("Терминал"))
     {
-        edited|=Number("Усиление, дБ",s.gain,0,120);
-        edited|=Number("Шум, К",s.noiseK,1,10000);
-        for (int i=0;i<2;++i)
+        edited|=Number("Усиление, дБ",settings.gain,0,120);
+        edited|=Number("Шум, К",settings.noiseK,1,10000);
+        for (int i=0;i<n.ModeCount();++i)
         {
-            bool band=s.bands&(1<<i);
-            if (ui::Checkbox(i ? "Экономичный" : "Быстрый",&band)) { s.bands^=1<<i; edited=true; }
+            bool band=settings.Supports(i);
+            if (ui::Checkbox(n.GetMode(i).name.c_str(),&band))
+            {
+                while (settings.bands.GetLength()<=std::size_t(i)) settings.bands.Append(false);
+                settings.bands.Get(i)=band;
+                edited=true;
+            }
         }
     }
     if (ui::CollapsingHeader("Автономные задания"))
     {
-        PickStation("Адресат",s.reportTo);
-        if (Number("Период, с",s.every,0,Day,60))
-            s.next=s.every>0 ? sim->now+s.every : INFINITY;
-        Number("Порог заряда",s.threshold,0,1,.05);
-        ui::Checkbox("Снимать при появлении цели",&s.observe);
-        if (s.observe) PickBody("Цель",s.watch);
+        auto oldTarget=settings.reportTo;
+        PickStation("Адресат",settings.reportTo);
+        edited|=oldTarget!=settings.reportTo;
+        if (Number("Период, с",settings.every,0,Day,60))
+            { settings.next=settings.every>0 ? sim->now+settings.every : INFINITY; edited=true; }
+        edited|=Number("Порог заряда",settings.threshold,0,1,.05);
+        edited|=ui::Checkbox("Снимать при появлении цели",&settings.observe);
+        if (settings.observe) { auto old=settings.watch; PickBody("Цель",settings.watch); edited|=old!=settings.watch; }
         Note("Нулевой период или порог отключает соответствующее условие.");
     }
-    if (edited) pending=[this]{sim->Changed();};
-    if (n.stations.GetLength()>1 && ui::Button("Удалить станцию")) ui::OpenPopup("Удаление");
+    if (edited) n.ConfigureStation(selected,std::move(settings));
+    if (n.Stations().GetLength()>1 && ui::Button("Удалить станцию")) ui::OpenPopup("Удаление");
     if (ui::BeginPopup("Удаление"))
     {
         ui::TextUnformatted("Станция потеряет свою очередь и файлы.");
         if (ui::Button("Подтвердить"))
         {
-            pending=[this]{sim->net.Remove(selected); sim->Changed();};
+            pending=[this]{sim->net.Remove(selected);};
             ui::CloseCurrentPopup();
         }
         ui::EndPopup();
@@ -190,9 +198,8 @@ void GuiApp::Stations()
         Number("Широта",newSite.latitude,-90,90);
     }
     if (Primary("Разместить")) pending=[this]{
-        if (!sim->net.world.Exists(newSite.body,sim->now)) throw std::runtime_error("Объект недоступен");
+        if (!sim->net.Environment().Exists(newSite.body,sim->now)) throw std::runtime_error("Объект недоступен");
         selected=sim->net.Add(stationName,newSite);
-        sim->Changed();
     };
     ui::EndDisabled();
     if (sim->active) Note("Сеть можно редактировать между операциями.");
@@ -207,31 +214,31 @@ void GuiApp::Channels()
     if (selected==peer) { Note("Выберите две разные станции."); return; }
     if (ui::Button("Поменять направление")) std::swap(selected,peer);
     auto a=selected,b=peer;
-    double d=(n.world.Position(n.Get(a).site,sim->now)-n.world.Position(n.Get(b).site,sim->now)).Length();
+    double d=(n.Environment().Position(n.Get(a).site,sim->now)-n.Environment().Position(n.Get(b).site,sim->now)).Length();
     ui::Text("%.0f км     %.3f с в одну сторону",d,d/C);
-    bool exists=n.graph.ContainsArc(a,b);
-    bool enabled=exists && n.graph.GetArcData(a,b).enabled;
+    bool exists=n.Topology().ContainsArc(a,b);
+    bool enabled=exists && n.Topology().GetArcData(a,b).enabled;
     ui::BeginDisabled(bool(sim->active));
     if (ui::Button(enabled ? "Отключить" : exists ? "Включить" : "Создать канал"))
-        pending=[this,a,b,enabled]{sim->net.Connect(a,b,!enabled); sim->Changed();};
+        pending=[this,a,b,enabled]{sim->net.Connect(a,b,!enabled);};
     if (exists)
     {
         ui::SameLine();
-        if (ui::Button("Удалить дугу")) pending=[this,a,b]{sim->net.graph.RemoveArc(a,b); sim->Changed();};
+        if (ui::Button("Удалить дугу")) pending=[this,a,b]{sim->net.Disconnect(a,b);};
     }
     ui::EndDisabled();
     if (enabled)
     {
         ui::Separator();
         Overline("ОКНА ОТ НАЧАЛА СЦЕНАРИЯ");
-        for (int i=0;i<2;++i)
+        for (int i=0;i<n.ModeCount();++i)
         {
             auto radio=n.Link(a,b,i,sim->now);
-            ui::TextColored(Tint(radio.usable ? Green : Muted),"%s    %s",i ? "Экономичный" : "Быстрый",
+            ui::TextColored(Tint(radio.usable ? Green : Muted),"%s    %s",n.GetMode(i).name.c_str(),
                             radio.usable ? "Доступен" : "Закрыт");
             if (radio.usable) ui::Text("Вероятность ошибки бита %.2g",radio.ber);
             int count=0;
-            for (auto& w:n.graph.GetArcData(a,b).contacts)
+            for (auto& w:n.Topology().GetArcData(a,b).contacts)
                 if (w.mode==i && w.time.end>sim->now && count++<4)
                     ui::Text("  %.3f – %.3f ч",w.time.begin/3600,w.time.end/3600);
             if (!count) Note("Нет окон на текущем горизонте");
@@ -240,8 +247,13 @@ void GuiApp::Channels()
     ui::Separator();
     Overline("РАДИОРЕЖИМЫ СЕТИ");
     ui::BeginDisabled(bool(sim->active));
-    ui::Combo("Режим",&mode,"Быстрый\0Экономичный\0");
-    auto& m=n.modes[mode];
+    if (ui::BeginCombo("Режим",n.GetMode(mode).name.c_str()))
+    {
+        for (int i=0;i<n.ModeCount();++i)
+            if (ui::Selectable(n.GetMode(i).name.c_str(),mode==i)) mode=i;
+        ui::EndCombo();
+    }
+    auto m=n.GetMode(mode);
     bool edit=Number("Бит/с",m.rate,1,1e10,1000);
     edit|=Number("Частота, Гц",m.frequency,1e6,1e12,1e6);
     edit|=Number("Полоса, Гц",m.bandwidth,1,1e10,1000);
@@ -250,7 +262,7 @@ void GuiApp::Channels()
     m.transmit=std::max(m.transmit,m.watts);
     edit|=Number("Приём, Вт",m.receive,.01,1e5);
     edit|=Number("Предел BER",m.maxBer,0,.1,1e-7);
-    if (edit) pending=[this]{sim->Changed();};
+    if (edit) pending=[this,m,id=mode]{sim->net.ConfigureMode(id,m);};
     ui::EndDisabled();
 }
 
@@ -258,22 +270,30 @@ void GuiApp::Environment()
 {
     auto& n=sim->net;
     Heading("Среда и события");
-    bool change=ui::Checkbox("Автоматические события",&sim->automatic);
+    bool automatic=n.AutomaticEvents();
+    if (ui::Checkbox("Автоматические события",&automatic)) sim->SetAutomatic(automatic);
     ui::Combo("Воздействие",&source,"Буря\0Помеха\0Отказ терминала\0Сбой питания\0");
-    auto& z=n.sources[source];
+    auto z=n.Sources().at(source);
+    auto oldTarget=z.target;
     PickStation("Область",z.target,true);
-    if (z.target) Number("Радиус, км",z.radius,0,1e10,1000);
+    bool change=z.target!=oldTarget;
+    if (z.target) change|=Number("Радиус, км",z.radius,0,1e10,1000);
     change|=Number("В сутки",z.perDay,0,100,.1);
-    Number("Длительность, с",z.duration,.1,Day,30);
-    Number("Сила",z.strength,0,10,.1);
-    if (source==1)
+    change|=Number("Длительность, с",z.duration,.1,Day,30);
+    change|=Number("Сила",z.strength,0,10,.1);
+    if (z.kind==Hazard::Noise)
     {
-        int band=z.band+1;
-        if (ui::Combo("Диапазон",&band,"Оба\0Быстрый\0Экономичный\0")) z.band=band-1;
+        if (ui::BeginCombo("Диапазон",z.band<0 ? "Все" : n.GetMode(z.band).name.c_str()))
+        {
+            if (ui::Selectable("Все",z.band<0)) { z.band=-1; change=true; }
+            for (int i=0;i<n.ModeCount();++i)
+                if (ui::Selectable(n.GetMode(i).name.c_str(),z.band==i)) { z.band=i; change=true; }
+            ui::EndCombo();
+        }
     }
-    if (change) sim->RatesChanged();
+    if (change) sim->ConfigureSource(source,z);
     ui::SliderInt("Интервал, ч",&interval,1,168);
-    ui::Text("Вероятность за %d ч    %.2f%%",interval,sim->automatic ? 100*z.Probability(interval*3600.) : 0.);
+    ui::Text("Вероятность за %d ч    %.2f%%",interval,automatic ? 100*z.Probability(interval*3600.) : 0.);
     if (Primary("Запустить вручную")) pending=[this,z]{sim->Trigger(z);};
     ui::Separator();
     Overline("ЗАПУСК ОБЪЕКТА");
@@ -287,13 +307,12 @@ void GuiApp::Environment()
     if (ui::InputScalarN("V, км/с",ImGuiDataType_Double,v,3,nullptr,nullptr,"%.5g"))
         velocity={v[0],v[1],v[2]};
     if (ui::Button("Добавить объект")) pending=[this]{
-        auto& world=sim->net.world;
+        auto& world=sim->net.Environment();
         auto st=world.At(body,sim->now);
         st.p=st.p+offset; st.v=st.v+velocity;
-        newSite.body=world.Launch(objectName,st,radius,sim->now,asteroid);
+        newSite.body=sim->net.Launch(objectName,st,radius,sim->now,asteroid);
         focus=body; pan={}; scale=1;
-        sim->Changed();
     };
-    for (int i=Natural;i<n.world.Count();++i)
-        ui::Text("%s   %s",n.world.Name(i).c_str(),n.world.Exists(i,sim->now) ? "В полёте":"Столкновение");
+    for (int i=Natural;i<n.Environment().Count();++i)
+        ui::Text("%s   %s",n.Environment().Name(i).c_str(),n.Environment().Exists(i,sim->now) ? "В полёте":"Столкновение");
 }

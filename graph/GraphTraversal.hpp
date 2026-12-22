@@ -7,6 +7,8 @@ struct TraversalResult
 {
     SearchStatus status = SearchStatus::UnknownVertex;
     std::uint64_t version = 0;
+    const void* owner=nullptr;
+    template<class G> bool IsCurrent(const G& g) const { return owner==&g && version==g.GetVersion(); }
     ArraySequence<std::size_t> order;
     ArraySequence<std::optional<std::size_t>> parent;
 };
@@ -15,7 +17,9 @@ template<typename Graph>
 TraversalResult Traverse(const Graph& graph, const typename Graph::KeyType& key, bool depth,
                          std::optional<std::size_t> target = {})
 {
+    typename Graph::ReadGuard read(graph);
     TraversalResult result;
+    result.owner=&graph;
     result.version = graph.GetVersion();
     auto root = graph.FindVertexIndex(key);
     if (!root) { return result; }
@@ -71,6 +75,7 @@ TraversalResult DFS(const G& g, const typename G::KeyType& key) { return Travers
 template<typename G>
 bool IsReachable(const G& g, const typename G::KeyType& from, const typename G::KeyType& to)
 {
+    typename G::ReadGuard read(g);
     auto i = g.FindVertexIndex(to);
     return i && Traverse(g, from, false, i).status == SearchStatus::Found;
 }

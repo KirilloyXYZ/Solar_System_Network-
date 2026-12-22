@@ -5,88 +5,83 @@
 #include <stdexcept>
 
 #include "IDictionary.hpp"
+#include "../lab1/Sequence.hpp"
 #include "../lab1/BinarySearchTree.hpp"
 
-template<typename K, typename T>
+template<typename K, typename T,typename Compare=std::less<K>>
 class TreeDictionary : public IDictionary<K, T>
 {
 private:
-    BinarySearchTree<T, K> items;
-    bool (*compare)(const K&, const K&);
+    BinarySearchTree<T, K, Compare> items;
 
 public:
-    explicit TreeDictionary(bool (*compare)(const K&, const K&) = CompareValues<K>);
+    explicit TreeDictionary(Compare compare={});
 
     std::size_t GetCount() const override;
-    std::size_t GetCapacity() const override;
     const T& Get(const K& key) const override;
     const T* Find(const K& key) const override;
     bool ContainsKey(const K& key) const override;
-    void Add(const K& key, const T& value) override;
-    void Set(const K& key, const T& value) override;
+    void Add(K key, T value) override;
+    void Set(K key, T value) override;
     void Remove(const K& key) override;
     bool TryRemove(const K& key) override;
     void Clear() override;
-    void Load(const Sequence<std::pair<K, T>>& entries) override;
+    void Load(const Sequence<std::pair<K, T>>& entries);
     bool IsValid() const;
     std::unique_ptr<IEnumerator<T, K>> GetEnumerator() const override;
-    std::unique_ptr<IDictionary<K, T>> Clone() const override;
-    std::unique_ptr<IDictionary<K, T>> CreateEmpty() const override;
+    std::unique_ptr<IDictionary<K, T>> Clone() const;
+    std::unique_ptr<IDictionary<K, T>> CreateEmpty() const;
 };
 
-template<typename K, typename T>
-TreeDictionary<K, T>::TreeDictionary(bool (*compare)(const K&, const K&)) : items(compare), compare(compare) { }
+template<typename K, typename T,typename Compare>
+TreeDictionary<K, T, Compare>::TreeDictionary(Compare compare) : items(std::move(compare)) { }
 
-template<typename K, typename T>
-std::size_t TreeDictionary<K, T>::GetCount() const { return this->items.GetCount(); }
+template<typename K, typename T,typename Compare>
+std::size_t TreeDictionary<K, T, Compare>::GetCount() const { return this->items.GetCount(); }
 
-template<typename K, typename T>
-std::size_t TreeDictionary<K, T>::GetCapacity() const
+
+template<typename K, typename T,typename Compare>
+const T& TreeDictionary<K, T, Compare>::Get(const K& key) const { return this->items.Get(key); }
+
+template<typename K, typename T,typename Compare>
+const T* TreeDictionary<K, T, Compare>::Find(const K& key) const { return this->items.Find(key); }
+
+template<typename K, typename T,typename Compare>
+bool TreeDictionary<K, T, Compare>::ContainsKey(const K& key) const { return this->items.Contains(key); }
+
+template<typename K, typename T,typename Compare>
+void TreeDictionary<K, T, Compare>::Add(K key, T value)
 {
-    return std::numeric_limits<std::size_t>::max();
+    if (!this->items.Insert(std::move_if_noexcept(key),std::move_if_noexcept(value))) { throw std::invalid_argument("TreeDictionary::Add: duplicate key"); }
 }
 
-template<typename K, typename T>
-const T& TreeDictionary<K, T>::Get(const K& key) const { return this->items.Get(key); }
-
-template<typename K, typename T>
-const T* TreeDictionary<K, T>::Find(const K& key) const { return this->items.Find(key); }
-
-template<typename K, typename T>
-bool TreeDictionary<K, T>::ContainsKey(const K& key) const { return this->items.Contains(key); }
-
-template<typename K, typename T>
-void TreeDictionary<K, T>::Add(const K& key, const T& value)
+template<typename K, typename T,typename Compare>
+void TreeDictionary<K, T, Compare>::Set(K key, T value)
 {
-    if (!this->items.Insert(key, value)) { throw std::invalid_argument("TreeDictionary::Add: duplicate key"); }
+    if (ContainsKey(key)) this->items.Update(key,std::move_if_noexcept(value));
+    else this->items.Insert(std::move_if_noexcept(key),std::move_if_noexcept(value));
 }
 
-template<typename K, typename T>
-void TreeDictionary<K, T>::Set(const K& key, const T& value)
-{
-    if (!this->items.Update(key, value)) { this->items.Insert(key, value); }
-}
-
-template<typename K, typename T>
-void TreeDictionary<K, T>::Remove(const K& key)
+template<typename K, typename T,typename Compare>
+void TreeDictionary<K, T, Compare>::Remove(const K& key)
 {
     if (!this->TryRemove(key)) { throw std::out_of_range("TreeDictionary::Remove: key not found"); }
 }
 
-template<typename K, typename T>
-bool TreeDictionary<K, T>::TryRemove(const K& key) { return this->items.Remove(key); }
+template<typename K, typename T,typename Compare>
+bool TreeDictionary<K, T, Compare>::TryRemove(const K& key) { return this->items.Remove(key); }
 
-template<typename K, typename T>
-void TreeDictionary<K, T>::Clear() { this->items.Clear(); }
+template<typename K, typename T,typename Compare>
+void TreeDictionary<K, T, Compare>::Clear() { this->items.Clear(); }
 
-template<typename K, typename T>
-void TreeDictionary<K, T>::Load(const Sequence<std::pair<K, T>>& entries)
+template<typename K, typename T,typename Compare>
+void TreeDictionary<K, T, Compare>::Load(const Sequence<std::pair<K, T>>& entries)
 {
-    TreeDictionary<K, T> result(this->compare);
+    TreeDictionary<K, T, Compare> result(this->items.Comparator());
     for (std::size_t i = 0; i < entries.GetLength(); ++i)
     {
         const auto& entry = entries.Get(i);
-        if (i > 0 && !this->compare(entries.Get(i - 1).first, entry.first))
+        if (i > 0 && !this->items.Comparator()(entries.Get(i - 1).first, entry.first))
         {
             throw std::invalid_argument("TreeDictionary::Load: keys must be strictly ordered");
         }
@@ -95,25 +90,25 @@ void TreeDictionary<K, T>::Load(const Sequence<std::pair<K, T>>& entries)
     this->items = std::move(result.items);
 }
 
-template<typename K, typename T>
-bool TreeDictionary<K, T>::IsValid() const { return this->items.IsValid(); }
+template<typename K, typename T,typename Compare>
+bool TreeDictionary<K, T, Compare>::IsValid() const { return this->items.IsValid(); }
 
-template<typename K, typename T>
-std::unique_ptr<IEnumerator<T, K>> TreeDictionary<K, T>::GetEnumerator() const
+template<typename K, typename T,typename Compare>
+std::unique_ptr<IEnumerator<T, K>> TreeDictionary<K, T, Compare>::GetEnumerator() const
 {
     return this->items.GetEnumerator();
 }
 
-template<typename K, typename T>
-std::unique_ptr<IDictionary<K, T>> TreeDictionary<K, T>::Clone() const
+template<typename K, typename T,typename Compare>
+std::unique_ptr<IDictionary<K, T>> TreeDictionary<K, T, Compare>::Clone() const
 {
-    return std::make_unique<TreeDictionary<K, T>>(*this);
+    return std::make_unique<TreeDictionary<K, T, Compare>>(*this);
 }
 
-template<typename K, typename T>
-std::unique_ptr<IDictionary<K, T>> TreeDictionary<K, T>::CreateEmpty() const
+template<typename K, typename T,typename Compare>
+std::unique_ptr<IDictionary<K, T>> TreeDictionary<K, T, Compare>::CreateEmpty() const
 {
-    return std::make_unique<TreeDictionary<K, T>>(this->compare);
+    return std::make_unique<TreeDictionary<K, T, Compare>>(this->items.Comparator());
 }
 
 #endif

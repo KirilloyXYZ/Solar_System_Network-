@@ -53,11 +53,11 @@ void GuiApp::Reset()
 void GuiApp::ValidateSelection()
 {
     auto& n=sim->net;
-    if (!n.graph.ContainsVertex(selected)) selected=n.stations.Get(0).id;
-    if (!n.graph.ContainsVertex(peer) || (peer==selected && n.stations.GetLength()>1))
+    if (!n.Topology().ContainsVertex(selected)) selected=n.Stations().Get(0).id;
+    if (!n.Topology().ContainsVertex(peer) || (peer==selected && n.Stations().GetLength()>1))
     {
         peer=selected;
-        for (auto& station:n.stations) if (station.id!=selected) { peer=station.id; break; }
+        for (auto& station:n.Stations()) if (station.id!=selected) { peer=station.id; break; }
     }
 }
 
@@ -81,13 +81,13 @@ void GuiApp::Poll()
         }
         if (!running) return;
         budget+=std::min(.15f,ui::GetIO().DeltaTime)*speed;
-        for (int i=0;i<12 && budget>=0 && sim->now<sim->net.world.Limit();++i)
+        for (int i=0;i<12 && budget>=0 && sim->now<sim->net.Environment().Limit();++i)
         {
             double previous=sim->now;
             sim->Step();
             budget-=sim->now-previous;
         }
-        if (sim->now>=sim->net.world.Limit()) running=false;
+        if (sim->now>=sim->net.Environment().Limit()) running=false;
     }
     catch (const std::exception& e)
     {
@@ -100,12 +100,12 @@ void GuiApp::Poll()
 void GuiApp::PickStation(const char* label,int& address,bool all)
 {
     auto& n=sim->net;
-    if (!n.graph.ContainsVertex(address)) address=all ? 0 : selected;
+    if (!n.Topology().ContainsVertex(address)) address=all ? 0 : selected;
     auto name=address ? n.Get(address).name : std::string("Вся сеть");
     if (ui::BeginCombo(label,name.c_str()))
     {
         if (all && ui::Selectable("Вся сеть",address==0)) address=0;
-        for (auto& station:n.stations)
+        for (auto& station:n.Stations())
         {
             ui::PushID(station.id);
             if (ui::Selectable(station.name.c_str(),station.id==address)) address=station.id;
@@ -117,7 +117,7 @@ void GuiApp::PickStation(const char* label,int& address,bool all)
 
 void GuiApp::PickBody(const char* label,int& index)
 {
-    auto& world=sim->net.world;
+    auto& world=sim->net.Environment();
     if (ui::BeginCombo(label,world.Name(index).c_str()))
     {
         for (int i=0;i<world.Count();++i)
@@ -135,7 +135,7 @@ void GuiApp::Toolbar()
     Heading("Solar System Network",21);
     ui::SameLine(248);
     bool busy=experiment && !experiment->Done();
-    ui::BeginDisabled(busy || sim->now>=sim->net.world.Limit());
+    ui::BeginDisabled(busy || sim->now>=sim->net.Environment().Limit());
     if (Primary(running ? "Пауза" : "Пуск",{78,0})) running=!running;
     ui::SameLine();
     if (ui::Button("Шаг")) { running=false; budget=0; pending=[this]{sim->Step();}; }
@@ -144,7 +144,7 @@ void GuiApp::Toolbar()
     ui::SliderFloat("##speed",&speed,1,50000,"%.0f x",ImGuiSliderFlags_Logarithmic);
     ui::EndDisabled();
     ui::SameLine();
-    ui::TextColored(Tint(Blue),"%s TDB",Calendar(sim->net.world.epoch+sim->now).c_str());
+    ui::TextColored(Tint(Blue),"%s TDB",Calendar(sim->net.Environment().epoch+sim->now).c_str());
     const char* pages[]={"Задания","Станции","Связь","Среда","Решения","Сравнение","Сценарий"};
     for (int i=0;i<7;++i)
     {

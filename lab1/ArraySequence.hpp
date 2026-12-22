@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <memory>
 
+#include <initializer_list>
 #include "Sequence.hpp"
 #include "DynamicArray.hpp"
 
@@ -14,6 +15,7 @@ private:
     DynamicArray<T> items;
 
 public:
+    ArraySequence(std::initializer_list<T> values):ArraySequence(values.begin(),values.size()) {}
     ArraySequence();
     explicit ArraySequence(std::size_t capacity);
     ArraySequence(const T* items, std::size_t count);
@@ -27,9 +29,9 @@ public:
     T& Get(std::size_t index) override;
     std::size_t GetLength() const override;
     std::size_t GetCapacity() const;
-    void Append(const T& value) override;
+    void Append(T value) override;
     void Reserve(std::size_t capacity);
-    void InsertAt(std::size_t index, const T& value);
+    void InsertAt(std::size_t index, T value);
     void RemoveAt(std::size_t index) override;
     void Clear();
     T* begin() { return items.begin(); }
@@ -69,9 +71,9 @@ std::size_t ArraySequence<T>::GetLength() const
 }
 
 template<typename T>
-void ArraySequence<T>::Append(const T& value)
+void ArraySequence<T>::Append(T value)
 {
-    this->items.PushBack(value);
+    this->items.PushBack(std::move_if_noexcept(value));
 }
 
 template<typename T>
@@ -87,9 +89,9 @@ void ArraySequence<T>::Reserve(std::size_t capacity)
 }
 
 template<typename T>
-void ArraySequence<T>::InsertAt(std::size_t index, const T& value)
+void ArraySequence<T>::InsertAt(std::size_t index, T value)
 {
-    this->items.InsertAt(index, value);
+    this->items.InsertAt(index, std::move_if_noexcept(value));
 }
 
 template<typename T>

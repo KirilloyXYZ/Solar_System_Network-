@@ -1,279 +1,143 @@
-#ifndef DYNAMICARRAY_HPP
-#define DYNAMICARRAY_HPP
-
-#include <cstddef>
+#pragma once
+#include <algorithm>
+#include <limits>
+#include <memory>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
 
-template<typename T>
-class DynamicArray
+template<class T>
+class ArrayStorage
 {
-private:
-    T* items;
-    std::size_t size;
-    std::size_t capacity;
+protected:
+    std::unique_ptr<T[]> items;
+    std::size_t size=0, capacity=0;
+    static constexpr auto MaxSize=std::numeric_limits<std::size_t>::max()/sizeof(T);
+    static constexpr bool Move=std::is_nothrow_move_assignable_v<T> || !std::is_copy_assignable_v<T>;
+    static constexpr bool Safe=Move ? std::is_nothrow_move_assignable_v<T> : std::is_nothrow_copy_assignable_v<T>;
 
-    void Reallocate(std::size_t newCapacity, const T* appended = nullptr);
-    void Swap(DynamicArray<T>& other) noexcept;
-
+    static void Transfer(T& to,T& from)
+    {
+        if constexpr (Move) to=std::move(from);
+        else to=from;
+    }
+    std::size_t NextCapacity() const
+    {
+        if (size==MaxSize) throw std::length_error("DynamicArray is full");
+        return capacity ? (capacity>MaxSize/2 ? MaxSize : capacity*2) : 1;
+    }
 public:
-    DynamicArray();
-    DynamicArray(const T* items, std::size_t count);
-    DynamicArray(const DynamicArray<T>& other);
-    DynamicArray(DynamicArray<T>&& other) noexcept;
-    DynamicArray<T>& operator=(const DynamicArray<T>& other);
-    DynamicArray<T>& operator=(DynamicArray<T>&& other) noexcept;
-    ~DynamicArray();
-
-    const T& Get(std::size_t index) const;
-    T& Get(std::size_t index);
-    std::size_t GetSize() const;
-    std::size_t GetCapacity() const;
-    void Reserve(std::size_t newCapacity);
-    void PushBack(const T& value);
-    void InsertAt(std::size_t index, const T& value);
-    void RemoveAt(std::size_t index);
-    void Clear() noexcept;
-    T* begin() { return items; }
-    T* end() { return size ? items+size : items; }
-    const T* begin() const { return items; }
-    const T* end() const { return size ? items+size : items; }
-};
-
-template<typename T>
-DynamicArray<T>::DynamicArray() : items(nullptr), size(0), capacity(0) { }
-
-template<typename T>
-DynamicArray<T>::DynamicArray(const T* items, std::size_t count) : DynamicArray<T>()
-{
-    if (items == nullptr && count > 0)
+    ArrayStorage()=default;
+    ArrayStorage(ArrayStorage&& other) noexcept { *this=std::move(other); }
+    ArrayStorage& operator=(ArrayStorage&& other) noexcept
     {
-        throw std::invalid_argument("DynamicArray: invalid items or count");
-    }
-
-    try
-    {
-        this->Reserve(count);
-        for (std::size_t i = 0; i < count; ++i)
+        if (this!=&other)
         {
-            this->PushBack(items[i]);
+            items=std::move(other.items);
+            size=std::exchange(other.size,0);
+            capacity=std::exchange(other.capacity,0);
         }
+        return *this;
     }
-    catch (...)
+    void Reserve(std::size_t n)
     {
-        this->Clear();
-        throw;
+        if (n<=capacity) return;
+        if (n>MaxSize) throw std::length_error("DynamicArray capacity overflow");
+        std::unique_ptr<T[]> buffer(new T[n]);
+        for (std::size_t i=0;i<size;++i) Transfer(buffer[i],items[i]);
+        items=std::move(buffer);
+        capacity=n;
     }
-}
-
-template<typename T>
-DynamicArray<T>::DynamicArray(const DynamicArray<T>& other)
-    : DynamicArray<T>(other.items, other.size) { }
-
-template<typename T>
-DynamicArray<T>::DynamicArray(DynamicArray<T>&& other) noexcept
-    : items(other.items), size(other.size), capacity(other.capacity)
-{
-    other.items = nullptr;
-    other.size = 0;
-    other.capacity = 0;
-}
-
-template<typename T>
-DynamicArray<T>& DynamicArray<T>::operator=(const DynamicArray<T>& other)
-{
-    if (this != &other)
+    // Stage the argument before modifying aliased storage. A throwing move-only
+    // assignment can leave moved-from elements, but storage and size stay valid.
+    void PushBack(T value) { Insert(size,value); }
+    void InsertAt(std::size_t index,T value) { Insert(index,value); }
+private:
+    void Insert(std::size_t index,T& value)
     {
-        DynamicArray<T> copy(other);
-        this->Swap(copy);
-    }
-    return *this;
-}
-
-template<typename T>
-DynamicArray<T>& DynamicArray<T>::operator=(DynamicArray<T>&& other) noexcept
-{
-    if (this != &other)
-    {
-        this->Clear();
-        this->items = other.items;
-        this->size = other.size;
-        this->capacity = other.capacity;
-        other.items = nullptr;
-        other.size = 0;
-        other.capacity = 0;
-    }
-    return *this;
-}
-
-template<typename T>
-DynamicArray<T>::~DynamicArray()
-{
-    this->Clear();
-}
-
-template<typename T>
-void DynamicArray<T>::Swap(DynamicArray<T>& other) noexcept
-{
-    std::swap(this->items, other.items);
-    std::swap(this->size, other.size);
-    std::swap(this->capacity, other.capacity);
-}
-
-template<typename T>
-void DynamicArray<T>::Clear() noexcept
-{
-    delete[] this->items;
-    this->items = nullptr;
-    this->size = 0;
-    this->capacity = 0;
-}
-
-template<typename T>
-void DynamicArray<T>::Reallocate(std::size_t newCapacity, const T* appended)
-{
-    T* newItems = new T[newCapacity];
-    std::size_t newSize = this->size;
-    try
-    {
-        for (std::size_t i = 0; i < this->size; ++i)
+        if (index>size) throw std::out_of_range("DynamicArray insert");
+        if (size==capacity || (index<size && !Safe && std::is_copy_assignable_v<T>))
         {
-            newItems[i] = this->items[i];
-        }
-        if (appended != nullptr)
-        {
-            newItems[newSize] = *appended;
-            ++newSize;
-        }
-    }
-    catch (...)
-    {
-        delete[] newItems;
-        throw;
-    }
-
-    this->Clear();
-    this->items = newItems;
-    this->size = newSize;
-    this->capacity = newCapacity;
-}
-
-template<typename T>
-void DynamicArray<T>::Reserve(std::size_t newCapacity)
-{
-    if (newCapacity > this->capacity)
-    {
-        this->Reallocate(newCapacity);
-    }
-}
-
-template<typename T>
-void DynamicArray<T>::PushBack(const T& value)
-{
-    if (this->size == this->capacity)
-    {
-        std::size_t newCapacity;
-        if (this->capacity == 0)
-        {
-            newCapacity = 1;
+            auto n=size==capacity ? NextCapacity() : capacity;
+            std::unique_ptr<T[]> buffer(new T[n]);
+            Transfer(buffer[index],value);
+            for (std::size_t i=0;i<size;++i) Transfer(buffer[i+(i>=index)],items[i]);
+            items=std::move(buffer);
+            capacity=n;
         }
         else
         {
-            newCapacity = this->capacity * 2;
-            if (newCapacity <= this->capacity)
-            {
-                throw std::length_error("DynamicArray::PushBack: capacity overflow");
-            }
+            for (auto i=size;i>index;--i) Transfer(items[i],items[i-1]);
+            Transfer(items[index],value);
         }
-        this->Reallocate(newCapacity, &value);
+        ++size;
     }
-    else
+public:
+    void PopBack()
     {
-        this->items[this->size] = value;
-        ++this->size;
-    }
-}
-
-template<typename T>
-void DynamicArray<T>::InsertAt(std::size_t index, const T& value)
-{
-    if (index > this->size) { throw std::out_of_range("DynamicArray::InsertAt: index out of range"); }
-
-    // Копия нужна, если value ссылается на элемент самого массива.
-    T copy(value);
-    if constexpr (std::is_nothrow_copy_assignable<T>::value)
-    {
-        this->PushBack(copy);
-        for (std::size_t i = this->size - 1; i > index; --i) { this->items[i] = this->items[i - 1]; }
-        this->items[index] = copy;
-    }
-    else
-    {
-        // При бросающем присваивании собираем результат отдельно, сохраняя исходный массив.
-        DynamicArray<T> result;
-        result.Reserve(this->capacity);
-        for (std::size_t i = 0; i < index; ++i) { result.PushBack(this->items[i]); }
-        result.PushBack(copy);
-        for (std::size_t i = index; i < this->size; ++i) { result.PushBack(this->items[i]); }
-        this->Swap(result);
-    }
-}
-
-template<typename T>
-void DynamicArray<T>::RemoveAt(std::size_t index)
-{
-    if (index >= this->size) { throw std::out_of_range("DynamicArray::RemoveAt: index out of range"); }
-
-    if constexpr (std::is_nothrow_copy_assignable<T>::value)
-    {
+        if (!size) throw std::out_of_range("DynamicArray pop");
         T empty{};
-        for (std::size_t i = index; i + 1 < this->size; ++i) { this->items[i] = this->items[i + 1]; }
-        this->items[this->size - 1] = empty;
-        --this->size;
+        Transfer(items[size-1],empty);
+        --size;
     }
-    else
+    void RemoveAt(std::size_t index)
     {
-        DynamicArray<T> result;
-        result.Reserve(this->capacity);
-        for (std::size_t i = 0; i < this->size; ++i)
+        if (index>=size) throw std::out_of_range("DynamicArray remove");
+        if (index+1==size) { PopBack(); return; }
+        if constexpr (!Safe && std::is_copy_assignable_v<T>)
         {
-            if (i != index) { result.PushBack(this->items[i]); }
+            std::unique_ptr<T[]> buffer(new T[capacity]);
+            for (std::size_t i=0;i<size-1;++i) buffer[i]=items[i+(i>=index)];
+            items=std::move(buffer);
         }
-        this->Swap(result);
+        else
+        {
+            T empty{};
+            for (auto i=index;i+1<size;++i) Transfer(items[i],items[i+1]);
+            Transfer(items[size-1],empty);
+        }
+        --size;
     }
-}
-
-template<typename T>
-std::size_t DynamicArray<T>::GetCapacity() const
-{
-    return this->capacity;
-}
-
-template<typename T>
-const T& DynamicArray<T>::Get(std::size_t index) const
-{
-    if (index >= this->size)
+    void Clear() noexcept { items.reset(); capacity=size=0; }
+    std::size_t GetSize() const { return size; }
+    std::size_t GetCapacity() const { return capacity; }
+    const T& Get(std::size_t i) const
     {
-        throw std::out_of_range("DynamicArray::Get: index out of range");
+        if (i>=size) throw std::out_of_range("DynamicArray index");
+        return items[i];
     }
-    return this->items[index];
-}
-
-template<typename T>
-T& DynamicArray<T>::Get(std::size_t index)
-{
-    if (index >= this->size)
+    T& Get(std::size_t i)
     {
-        throw std::out_of_range("DynamicArray::Get: index out of range");
+        if (i>=size) throw std::out_of_range("DynamicArray index");
+        return items[i];
     }
-    return this->items[index];
-}
+    T* begin() { return items.get(); }
+    T* end() { return size ? begin()+size : begin(); }
+    const T* begin() const { return items.get(); }
+    const T* end() const { return size ? begin()+size : begin(); }
+};
 
-template<typename T>
-std::size_t DynamicArray<T>::GetSize() const
+template<class T,bool Copy=std::is_copy_assignable_v<T>>
+class DynamicArray : public ArrayStorage<T> {};
+
+template<class T>
+class DynamicArray<T,true> : public ArrayStorage<T>
 {
-    return this->size;
-}
-
-#endif
+public:
+    DynamicArray()=default;
+    DynamicArray(const T* src,std::size_t n)
+    {
+        if (!src && n) throw std::invalid_argument("Null array");
+        this->Reserve(n);
+        for (std::size_t i=0;i<n;++i) this->items[i]=src[i];
+        this->size=n;
+    }
+    DynamicArray(const DynamicArray& other):DynamicArray(other.begin(),other.size) {}
+    DynamicArray& operator=(const DynamicArray& other)
+    {
+        if (this!=&other) *this=DynamicArray(other);
+        return *this;
+    }
+    DynamicArray(DynamicArray&&) noexcept=default;
+    DynamicArray& operator=(DynamicArray&&) noexcept=default;
+};

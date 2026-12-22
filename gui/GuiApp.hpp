@@ -19,6 +19,7 @@ class GuiApp
     solar::Site newSite{3};
     solar::Vec offset{8000,0,0},velocity{0,7.06,0};
     int selected=1,peer=2,body=3,target=3,priority=1,kind=1,source=0,mode=0;
+    int trialScenario=0;
     int page=0,focus=0;
     int deadline=24,lifetime=48,interval=24;
     float speed=600,scale=1;

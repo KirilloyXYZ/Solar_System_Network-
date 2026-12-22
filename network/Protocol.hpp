@@ -5,6 +5,7 @@ namespace solar
 constexpr std::size_t BlockSize=32768;
 std::uint32_t Crc32c(std::string_view data);
 std::string Sha256(std::string_view data);
+std::optional<Job> Decode(std::string_view frame);
 std::string Encode(const Job& j);
 struct Result
 {

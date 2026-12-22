@@ -1,17 +1,77 @@
 #pragma once
 #include "../network/Network.hpp"
+#include <functional>
 
-namespace solar
+namespace solar {
+struct StationSummary
 {
+    const std::string& name;
+    Site site;
+    bool relay;
+    double gain,noiseK,charge,base,peak;
+    std::size_t freeBytes;
+};
+
+class PlanningContext
+{
+    const Network& network;
+public:
+    const Graph& graph;
+    const World& world;
+    const std::array<Source,4>& sources;
+    const ArraySequence<Episode>& events;
+    const double horizon;
+    const bool automatic;
+    PlanningContext(const Network& n):network(n),graph(n.Topology()),world(n.Environment()),sources(n.Sources()),
+        events(n.Events()),horizon(n.Horizon()),automatic(n.AutomaticEvents()) {}
+    StationSummary Get(Address id) const
+    {
+        const auto& s=network.Get(id);
+        return {s.name,s.site,s.relay,s.gain,s.noiseK,s.charge,s.base,s.peak,s.Free()};
+    }
+    const Mode& GetMode(int id) const { return network.GetMode(id); }
+    bool Affects(const Source& s,Address a,double t,int mode=-1) const { return network.Affects(s,a,t,mode); }
+    bool CanReceive(Address a,Address b,int mode,Interval rx) const { return network.CanReceive(a,b,mode,rx); }
+    bool Online(Address a,double t) const { return network.Online(a,t); }
+    Radio Link(Address a,Address b,int mode,double t,Phase phase=Phase::Transmit) const
+    { return network.Link(a,b,mode,t,phase); }
+    double Charge(Address a,double charge,double t,double end,double watts=0,bool* ok=nullptr) const
+    { return network.Charge(a,charge,t,end,watts,ok); }
+};
+
 struct Policy
 {
-    Strategy strategy=Strategy::Risk;
+    std::string strategy="risk";
     double alpha=3600;
     bool firstOnly=false;
     int maxSearches=64;
 };
-
+using CandidateSink=std::function<void(Plan&)>;
+struct SearchRequest
+{
+    const PlanningContext& network;
+    const Job& job;
+    Address origin;
+    double now,end;
+    int budget;
+    bool checkPower;
+};
+using Search=void (*)(const SearchRequest&,const CandidateSink&);
+using Validator=std::string (*)(const PlanningContext&,const Job&,const Plan&,double);
+using Evaluator=double (*)(const Plan&,double);
+struct RoutingStrategy
+{
+    const char* id;
+    const char* name;
+    Search search;
+    ArraySequence<Validator> validators;
+    Evaluator evaluate;
+    bool checkPower,usesRisk;
+};
+const ArraySequence<RoutingStrategy>& Strategies();
+const RoutingStrategy& StrategyById(const std::string&);
 double UnionDuration(ArraySequence<Interval> intervals);
-double Probability(const Network& n,const Plan& plan,double now,double bits,bool firstOnly);
-Choice Decide(const Network& n,const Job& job,Address origin,double now,Policy policy);
+double Probability(const PlanningContext&,const Plan&,double now,double bits,bool firstOnly);
+Choice Decide(const PlanningContext&,const Job&,Address origin,double now,const Policy&);
+Choice Decide(const PlanningContext&,const Job&,Address origin,double now,const Policy&,const RoutingStrategy&);
 }

@@ -9,7 +9,7 @@ namespace ui=ImGui;
 void GuiApp::Map()
 {
     auto& n=sim->net;
-    auto& w=n.world;
+    auto& w=n.Environment();
     double t=sim->now;
     ui::SetNextItemWidth(136);
     int before=focus;
@@ -128,14 +128,14 @@ void GuiApp::Map()
         return p;
     };
     int activeCount=0;
-    for (auto& s:n.stations)
+    for (auto& s:n.Stations())
     {
         auto p=point(s);
-        n.graph.ForEachOutgoing(*n.graph.FindVertexIndex(s.id),[&](auto arc){
-            int to=n.graph.GetVertexKey(arc.to);
+        n.Topology().ForEachOutgoing(*n.Topology().FindVertexIndex(s.id),[&](auto arc){
+            int to=n.Topology().GetVertexKey(arc.to);
             auto q=point(n.Get(to));
             bool active=sim->active && sim->active->hop.arc==arc.id;
-            if (!active && !n.graph.Available(arc)) return;
+            if (!active && !n.Topology().Available(arc)) return;
             ++activeCount;
             float dx=q.x-p.x,dy=q.y-p.y,len=hypotf(dx,dy);
             if (len<5 || (!inside(p) && !inside(q))) return;
@@ -153,7 +153,7 @@ void GuiApp::Map()
             draw->AddTriangleFilled(c,{c.x-8*x+4*y,c.y-8*y-4*x},{c.x-8*x-4*y,c.y-8*y+4*x},color);
         });
     }
-    for (auto& st:n.stations)
+    for (auto& st:n.Stations())
     {
         auto p=point(st);
         if (!inside(p)) continue;
@@ -168,7 +168,7 @@ void GuiApp::Map()
     }
     char legend[192];
     std::snprintf(legend,sizeof(legend),"%zu станций     %d активных направлений     %s",
-        n.stations.GetLength(),activeCount,focus ? "линейный масштаб" : "схема");
+        n.Stations().GetLength(),activeCount,focus ? "линейный масштаб" : "схема");
     draw->AddText({start.x+2,start.y+area.y-20},Color(Muted),legend);
     draw->PopClipRect();
 }

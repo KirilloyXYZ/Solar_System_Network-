@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <memory>
+#include <functional>
 #include <ostream>
 #include <stdexcept>
 #include <string>
@@ -14,7 +15,7 @@
 #include "Stack.hpp"
 #include "Comparison.hpp"
 
-template<typename T, typename K>
+template<typename T, typename K, typename Compare=std::less<K>>
 class BinarySearchTree : public Tree<T, K>
 {
 private:
@@ -27,12 +28,13 @@ private:
         std::unique_ptr<Node> right;
         int height;
 
-        Node(const K& key, const T& value) : key(key), data(value), height(1) { }
+        template<class KeyArg,class ValueArg>
+        Node(KeyArg&& key,ValueArg&& value) : key(std::forward<KeyArg>(key)), data(std::forward<ValueArg>(value)), height(1) { }
     };
 
+    Compare compare;
     std::unique_ptr<Node> root;
     std::size_t count;
-    bool (*compare)(const K&, const K&);
     std::size_t version;
 
     const Node* FindNode(const K& key) const;
@@ -45,7 +47,7 @@ private:
     void RotateLeft(std::unique_ptr<Node>& node);
     void RotateRight(std::unique_ptr<Node>& node);
     void Balance(std::unique_ptr<Node>& node);
-    bool InsertNode(std::unique_ptr<Node>& node, const K& key, const T& value);
+    bool InsertNode(std::unique_ptr<Node>& node, K& key, T& value);
     bool RemoveNode(std::unique_ptr<Node>& node, const K& key);
     std::unique_ptr<Node> DetachMin(std::unique_ptr<Node>& node);
     int CheckNode(const Node* node, const K* lower, const K* upper, std::size_t& nodeCount) const;
@@ -59,20 +61,20 @@ private:
             const Node* node;
             std::size_t nextStep;
 
-            explicit Frame(const Node* node) : node(node), nextStep(0) { }
+            explicit Frame(const Node* node=nullptr) : node(node), nextStep(0) { }
         };
 
         Stack<Frame> frames;
         const Node* current;
         std::string steps;
-        const BinarySearchTree<T, K>& tree;
+        const BinarySearchTree<T, K, Compare>& tree;
         std::size_t expectedVersion;
 
         void CheckVersion() const;
         void CheckCurrent() const;
 
     public:
-        explicit Enumerator(const BinarySearchTree<T, K>& tree, TraversalOrder order = TraversalOrder::LKP);
+        explicit Enumerator(const BinarySearchTree<T, K, Compare>& tree, TraversalOrder order = TraversalOrder::LKP);
 
         bool MoveNext() override;
         const T& GetCurrent() const override;
@@ -80,26 +82,27 @@ private:
     };
 
 public:
-    explicit BinarySearchTree(bool (*compare)(const K&, const K&) = CompareValues<K>);
-    BinarySearchTree(const BinarySearchTree<T, K>& other);
-    BinarySearchTree(BinarySearchTree<T, K>&& other) noexcept;
-    BinarySearchTree<T, K>& operator=(const BinarySearchTree<T, K>& other);
-    BinarySearchTree<T, K>& operator=(BinarySearchTree<T, K>&& other) noexcept;
+    explicit BinarySearchTree(Compare compare={});
+    BinarySearchTree(const BinarySearchTree<T, K, Compare>& other);
+    BinarySearchTree(BinarySearchTree<T, K, Compare>&& other) noexcept(std::is_nothrow_move_constructible_v<Compare>);
+    BinarySearchTree<T, K, Compare>& operator=(const BinarySearchTree<T, K, Compare>& other);
+    BinarySearchTree<T, K, Compare>& operator=(BinarySearchTree<T, K, Compare>&& other) noexcept(std::is_nothrow_move_assignable_v<Compare>);
     ~BinarySearchTree() override = default;
 
-    bool Insert(const K& key, const T& value) override;
-    bool Update(const K& key, const T& value);
+    bool Insert(K key, T value) override;
+    bool Update(const K& key, T value);
     bool Remove(const K& key) override;
     bool Contains(const K& key) const override;
     const T& Get(const K& key) const override;
     const T* Find(const K& key) const;
     const T& operator[](const K& key) const;
-    BinarySearchTree<T, K>& operator+=(const std::pair<K, T>& item);
+    BinarySearchTree<T, K, Compare>& operator+=(const std::pair<K, T>& item);
 
-    std::unique_ptr<BinarySearchTree<T, K>> GetSubtree(const K& key) const;
-    bool ContainsSubtree(const BinarySearchTree<T, K>& subtree,
+    std::unique_ptr<BinarySearchTree<T, K, Compare>> GetSubtree(const K& key) const;
+    bool ContainsSubtree(const BinarySearchTree<T, K, Compare>& subtree,
                          bool (*equal)(const T&, const T&) = EqualValues<T>) const;
 
+    const Compare& Comparator() const { return compare; }
     std::size_t GetCount() const override;
     int GetHeight() const override;
     const T& GetRoot() const override;
@@ -110,58 +113,58 @@ public:
     bool IsValid() const;
     std::unique_ptr<IEnumerator<T, K>> GetEnumerator(TraversalOrder order = TraversalOrder::LKP) const override;
 
-    std::unique_ptr<Tree<T, K>> Map(T (*func)(const T&)) const override;
-    std::unique_ptr<Tree<T, K>> Where(bool (*predicate)(const T&)) const override;
-    T Reduce(T (*func)(const T&, const T&), const T& startValue) const override;
+    std::unique_ptr<Tree<T, K>> Map(T (*func)(const T&)) const;
+    std::unique_ptr<Tree<T, K>> Where(bool (*predicate)(const T&)) const;
+    T Reduce(T (*func)(const T&, const T&), const T& startValue) const;
 };
 
-template<typename T, typename K>
-BinarySearchTree<T, K>::BinarySearchTree(bool (*compare)(const K&, const K&))
-    : count(0), compare(compare), version(0)
+template<typename T, typename K, typename Compare>
+BinarySearchTree<T, K, Compare>::BinarySearchTree(Compare compare)
+    : compare(std::move(compare)), count(0), version(0)
 {
-    if (compare == nullptr)
+    if constexpr (std::is_pointer_v<Compare>) if (compare == nullptr)
     {
         throw std::invalid_argument("BinarySearchTree: null comparator");
     }
 }
 
-template<typename T, typename K>
-BinarySearchTree<T, K>::BinarySearchTree(const BinarySearchTree<T, K>& other)
-    : count(0), compare(other.compare), version(0)
+template<typename T, typename K, typename Compare>
+BinarySearchTree<T, K, Compare>::BinarySearchTree(const BinarySearchTree<T, K, Compare>& other)
+    : compare(other.compare), count(0), version(0)
 {
     this->root = this->CloneNode(other.root.get(), this->count);
 }
 
-template<typename T, typename K>
-BinarySearchTree<T, K>::BinarySearchTree(BinarySearchTree<T, K>&& other) noexcept
-    : root(std::move(other.root)), count(other.count), compare(other.compare), version(0)
+template<typename T, typename K, typename Compare>
+BinarySearchTree<T, K, Compare>::BinarySearchTree(BinarySearchTree<T, K, Compare>&& other) noexcept(std::is_nothrow_move_constructible_v<Compare>)
+    : compare(std::move_if_noexcept(other.compare)), root(std::move(other.root)), count(other.count), version(0)
 {
     other.count = 0;
     ++other.version;
 }
 
-template<typename T, typename K>
-BinarySearchTree<T, K>& BinarySearchTree<T, K>::operator=(const BinarySearchTree<T, K>& other)
+template<typename T, typename K, typename Compare>
+BinarySearchTree<T, K, Compare>& BinarySearchTree<T, K, Compare>::operator=(const BinarySearchTree<T, K, Compare>& other)
 {
     if (this != &other)
     {
-        BinarySearchTree<T, K> copy(other);
+        BinarySearchTree<T, K, Compare> copy(other);
+        this->compare = copy.compare;
         this->root = std::move(copy.root);
         this->count = copy.count;
-        this->compare = copy.compare;
         ++this->version;
     }
     return *this;
 }
 
-template<typename T, typename K>
-BinarySearchTree<T, K>& BinarySearchTree<T, K>::operator=(BinarySearchTree<T, K>&& other) noexcept
+template<typename T, typename K, typename Compare>
+BinarySearchTree<T, K, Compare>& BinarySearchTree<T, K, Compare>::operator=(BinarySearchTree<T, K, Compare>&& other) noexcept(std::is_nothrow_move_assignable_v<Compare>)
 {
     if (this != &other)
     {
+        this->compare = std::move(other.compare);
         this->root = std::move(other.root);
         this->count = other.count;
-        this->compare = other.compare;
         other.count = 0;
         ++this->version;
         ++other.version;
@@ -169,26 +172,26 @@ BinarySearchTree<T, K>& BinarySearchTree<T, K>::operator=(BinarySearchTree<T, K>
     return *this;
 }
 
-template<typename T, typename K>
-int BinarySearchTree<T, K>::NodeHeight(const Node* node) const
+template<typename T, typename K, typename Compare>
+int BinarySearchTree<T, K, Compare>::NodeHeight(const Node* node) const
 {
     return node == nullptr ? 0 : node->height;
 }
 
-template<typename T, typename K>
-void BinarySearchTree<T, K>::UpdateHeight(Node* node)
+template<typename T, typename K, typename Compare>
+void BinarySearchTree<T, K, Compare>::UpdateHeight(Node* node)
 {
     node->height = 1 + std::max(this->NodeHeight(node->left.get()), this->NodeHeight(node->right.get()));
 }
 
-template<typename T, typename K>
-int BinarySearchTree<T, K>::GetBalance(const Node* node) const
+template<typename T, typename K, typename Compare>
+int BinarySearchTree<T, K, Compare>::GetBalance(const Node* node) const
 {
     return this->NodeHeight(node->right.get()) - this->NodeHeight(node->left.get());
 }
 
-template<typename T, typename K>
-void BinarySearchTree<T, K>::RotateLeft(std::unique_ptr<Node>& node)
+template<typename T, typename K, typename Compare>
+void BinarySearchTree<T, K, Compare>::RotateLeft(std::unique_ptr<Node>& node)
 {
     std::unique_ptr<Node> newRoot = std::move(node->right);
     node->right = std::move(newRoot->left);
@@ -198,8 +201,8 @@ void BinarySearchTree<T, K>::RotateLeft(std::unique_ptr<Node>& node)
     node = std::move(newRoot);
 }
 
-template<typename T, typename K>
-void BinarySearchTree<T, K>::RotateRight(std::unique_ptr<Node>& node)
+template<typename T, typename K, typename Compare>
+void BinarySearchTree<T, K, Compare>::RotateRight(std::unique_ptr<Node>& node)
 {
     std::unique_ptr<Node> newRoot = std::move(node->left);
     node->left = std::move(newRoot->right);
@@ -209,8 +212,8 @@ void BinarySearchTree<T, K>::RotateRight(std::unique_ptr<Node>& node)
     node = std::move(newRoot);
 }
 
-template<typename T, typename K>
-void BinarySearchTree<T, K>::Balance(std::unique_ptr<Node>& node)
+template<typename T, typename K, typename Compare>
+void BinarySearchTree<T, K, Compare>::Balance(std::unique_ptr<Node>& node)
 {
     this->UpdateHeight(node.get());
     if (this->GetBalance(node.get()) > 1)
@@ -231,12 +234,12 @@ void BinarySearchTree<T, K>::Balance(std::unique_ptr<Node>& node)
     }
 }
 
-template<typename T, typename K>
-bool BinarySearchTree<T, K>::InsertNode(std::unique_ptr<Node>& node, const K& key, const T& value)
+template<typename T, typename K, typename Compare>
+bool BinarySearchTree<T, K, Compare>::InsertNode(std::unique_ptr<Node>& node, K& key, T& value)
 {
     if (node == nullptr)
     {
-        node = std::make_unique<Node>(key, value);
+        node = std::make_unique<Node>(std::move_if_noexcept(key),std::move_if_noexcept(value));
         return true;
     }
 
@@ -261,8 +264,8 @@ bool BinarySearchTree<T, K>::InsertNode(std::unique_ptr<Node>& node, const K& ke
     return inserted;
 }
 
-template<typename T, typename K>
-bool BinarySearchTree<T, K>::Insert(const K& key, const T& value)
+template<typename T, typename K, typename Compare>
+bool BinarySearchTree<T, K, Compare>::Insert(K key, T value)
 {
     if (this->compare(key, key))
     {
@@ -282,8 +285,8 @@ bool BinarySearchTree<T, K>::Insert(const K& key, const T& value)
     return inserted;
 }
 
-template<typename T, typename K>
-std::unique_ptr<typename BinarySearchTree<T, K>::Node> BinarySearchTree<T, K>::DetachMin(std::unique_ptr<Node>& node)
+template<typename T, typename K, typename Compare>
+std::unique_ptr<typename BinarySearchTree<T, K, Compare>::Node> BinarySearchTree<T, K, Compare>::DetachMin(std::unique_ptr<Node>& node)
 {
     if (node->left == nullptr)
     {
@@ -297,8 +300,8 @@ std::unique_ptr<typename BinarySearchTree<T, K>::Node> BinarySearchTree<T, K>::D
     return result;
 }
 
-template<typename T, typename K>
-bool BinarySearchTree<T, K>::RemoveNode(std::unique_ptr<Node>& node, const K& key)
+template<typename T, typename K, typename Compare>
+bool BinarySearchTree<T, K, Compare>::RemoveNode(std::unique_ptr<Node>& node, const K& key)
 {
     if (node == nullptr)
     {
@@ -341,8 +344,8 @@ bool BinarySearchTree<T, K>::RemoveNode(std::unique_ptr<Node>& node, const K& ke
     return removed;
 }
 
-template<typename T, typename K>
-bool BinarySearchTree<T, K>::Update(const K& key, const T& value)
+template<typename T, typename K, typename Compare>
+bool BinarySearchTree<T, K, Compare>::Update(const K& key, T value)
 {
     std::unique_ptr<Node>* link = &this->root;
     while (*link != nullptr)
@@ -352,11 +355,12 @@ bool BinarySearchTree<T, K>::Update(const K& key, const T& value)
         else if (this->compare(node->key, key)) { link = &node->right; }
         else
         {
-            if constexpr (std::is_nothrow_copy_assignable<T>::value) { node->data = value; }
+            if constexpr (std::is_nothrow_move_assignable_v<T> || !std::is_copy_constructible_v<K>) { node->data = std::move(value); }
+            else if constexpr (std::is_nothrow_copy_assignable<T>::value) { node->data = value; }
             else
             {
                 // Новый узел строится до изменения дерева: копирование T может бросить исключение.
-                auto replacement = std::make_unique<Node>(node->key, value);
+                auto replacement = std::make_unique<Node>(node->key,std::move_if_noexcept(value));
                 replacement->height = node->height;
                 replacement->left = std::move(node->left);
                 replacement->right = std::move(node->right);
@@ -369,8 +373,8 @@ bool BinarySearchTree<T, K>::Update(const K& key, const T& value)
     return false;
 }
 
-template<typename T, typename K>
-bool BinarySearchTree<T, K>::Remove(const K& key)
+template<typename T, typename K, typename Compare>
+bool BinarySearchTree<T, K, Compare>::Remove(const K& key)
 {
     bool removed = this->RemoveNode(this->root, key);
     if (removed)
@@ -381,14 +385,14 @@ bool BinarySearchTree<T, K>::Remove(const K& key)
     return removed;
 }
 
-template<typename T, typename K>
-bool BinarySearchTree<T, K>::Contains(const K& key) const
+template<typename T, typename K, typename Compare>
+bool BinarySearchTree<T, K, Compare>::Contains(const K& key) const
 {
     return this->FindNode(key) != nullptr;
 }
 
-template<typename T, typename K>
-const T& BinarySearchTree<T, K>::Get(const K& key) const
+template<typename T, typename K, typename Compare>
+const T& BinarySearchTree<T, K, Compare>::Get(const K& key) const
 {
     const Node* node = this->FindNode(key);
     if (node == nullptr)
@@ -399,27 +403,27 @@ const T& BinarySearchTree<T, K>::Get(const K& key) const
     return node->data;
 }
 
-template<typename T, typename K>
-const T* BinarySearchTree<T, K>::Find(const K& key) const
+template<typename T, typename K, typename Compare>
+const T* BinarySearchTree<T, K, Compare>::Find(const K& key) const
 {
     const Node* node = this->FindNode(key);
     return node == nullptr ? nullptr : &node->data;
 }
 
-template<typename T, typename K>
-std::size_t BinarySearchTree<T, K>::GetCount() const
+template<typename T, typename K, typename Compare>
+std::size_t BinarySearchTree<T, K, Compare>::GetCount() const
 {
     return this->count;
 }
 
-template<typename T, typename K>
-int BinarySearchTree<T, K>::GetHeight() const
+template<typename T, typename K, typename Compare>
+int BinarySearchTree<T, K, Compare>::GetHeight() const
 {
     return this->root == nullptr ? 0 : this->root->height;
 }
 
-template<typename T, typename K>
-const T& BinarySearchTree<T, K>::GetRoot() const
+template<typename T, typename K, typename Compare>
+const T& BinarySearchTree<T, K, Compare>::GetRoot() const
 {
     if (this->root == nullptr)
     {
@@ -429,8 +433,8 @@ const T& BinarySearchTree<T, K>::GetRoot() const
     return this->root->data;
 }
 
-template<typename T, typename K>
-const K& BinarySearchTree<T, K>::GetRootKey() const
+template<typename T, typename K, typename Compare>
+const K& BinarySearchTree<T, K, Compare>::GetRootKey() const
 {
     if (this->root == nullptr)
     {
@@ -440,8 +444,8 @@ const K& BinarySearchTree<T, K>::GetRootKey() const
     return this->root->key;
 }
 
-template<typename T, typename K>
-void BinarySearchTree<T, K>::Clear()
+template<typename T, typename K, typename Compare>
+void BinarySearchTree<T, K, Compare>::Clear()
 {
     if (this->root != nullptr)
     {
@@ -451,8 +455,8 @@ void BinarySearchTree<T, K>::Clear()
     }
 }
 
-template<typename T, typename K>
-void BinarySearchTree<T, K>::Print(std::ostream& stream, void (*write)(std::ostream&, const K&, const T&),
+template<typename T, typename K, typename Compare>
+void BinarySearchTree<T, K, Compare>::Print(std::ostream& stream, void (*write)(std::ostream&, const K&, const T&),
                                  std::size_t maxDepth, std::size_t maxNodes) const
 {
     if (write == nullptr || maxDepth == 0 || maxNodes == 0)
@@ -506,8 +510,8 @@ void BinarySearchTree<T, K>::Print(std::ostream& stream, void (*write)(std::ostr
     }
 }
 
-template<typename T, typename K>
-int BinarySearchTree<T, K>::CheckNode(const Node* node, const K* lower, const K* upper,
+template<typename T, typename K, typename Compare>
+int BinarySearchTree<T, K, Compare>::CheckNode(const Node* node, const K* lower, const K* upper,
                                     std::size_t& nodeCount) const
 {
     if (node == nullptr) { return 0; }
@@ -526,21 +530,21 @@ int BinarySearchTree<T, K>::CheckNode(const Node* node, const K* lower, const K*
     return height;
 }
 
-template<typename T, typename K>
-bool BinarySearchTree<T, K>::IsValid() const
+template<typename T, typename K, typename Compare>
+bool BinarySearchTree<T, K, Compare>::IsValid() const
 {
     std::size_t nodeCount = 0;
     return this->CheckNode(this->root.get(), nullptr, nullptr, nodeCount) >= 0 && nodeCount == this->count;
 }
 
-template<typename T, typename K>
-std::unique_ptr<IEnumerator<T, K>> BinarySearchTree<T, K>::GetEnumerator(TraversalOrder order) const
+template<typename T, typename K, typename Compare>
+std::unique_ptr<IEnumerator<T, K>> BinarySearchTree<T, K, Compare>::GetEnumerator(TraversalOrder order) const
 {
     return std::make_unique<Enumerator>(*this, order);
 }
 
-template<typename T, typename K>
-const typename BinarySearchTree<T, K>::Node* BinarySearchTree<T, K>::FindNode(const K& key) const
+template<typename T, typename K, typename Compare>
+const typename BinarySearchTree<T, K, Compare>::Node* BinarySearchTree<T, K, Compare>::FindNode(const K& key) const
 {
     const Node* current = this->root.get();
     while (current != nullptr)
@@ -562,21 +566,21 @@ const typename BinarySearchTree<T, K>::Node* BinarySearchTree<T, K>::FindNode(co
     return nullptr;
 }
 
-template<typename T, typename K>
-const T& BinarySearchTree<T, K>::operator[](const K& key) const
+template<typename T, typename K, typename Compare>
+const T& BinarySearchTree<T, K, Compare>::operator[](const K& key) const
 {
     return this->Get(key);
 }
 
-template<typename T, typename K>
-BinarySearchTree<T, K>& BinarySearchTree<T, K>::operator+=(const std::pair<K, T>& item)
+template<typename T, typename K, typename Compare>
+BinarySearchTree<T, K, Compare>& BinarySearchTree<T, K, Compare>::operator+=(const std::pair<K, T>& item)
 {
     this->Insert(item.first, item.second);
     return *this;
 }
 
-template<typename T, typename K>
-std::unique_ptr<typename BinarySearchTree<T, K>::Node> BinarySearchTree<T, K>::CloneNode(
+template<typename T, typename K, typename Compare>
+std::unique_ptr<typename BinarySearchTree<T, K, Compare>::Node> BinarySearchTree<T, K, Compare>::CloneNode(
     const Node* node, std::size_t& nodeCount) const
 {
     if (node == nullptr) { return nullptr; }
@@ -588,18 +592,18 @@ std::unique_ptr<typename BinarySearchTree<T, K>::Node> BinarySearchTree<T, K>::C
     return result;
 }
 
-template<typename T, typename K>
-std::unique_ptr<BinarySearchTree<T, K>> BinarySearchTree<T, K>::GetSubtree(const K& key) const
+template<typename T, typename K, typename Compare>
+std::unique_ptr<BinarySearchTree<T, K, Compare>> BinarySearchTree<T, K, Compare>::GetSubtree(const K& key) const
 {
     const Node* node = this->FindNode(key);
     if (node == nullptr) { throw std::out_of_range("BinarySearchTree::GetSubtree: key not found"); }
-    std::unique_ptr<BinarySearchTree<T, K>> result = std::make_unique<BinarySearchTree<T, K>>(this->compare);
+    std::unique_ptr<BinarySearchTree<T, K, Compare>> result = std::make_unique<BinarySearchTree<T, K, Compare>>(this->compare);
     result->root = this->CloneNode(node, result->count);
     return result;
 }
 
-template<typename T, typename K>
-bool BinarySearchTree<T, K>::EqualNodes(const Node* left, const Node* right,
+template<typename T, typename K, typename Compare>
+bool BinarySearchTree<T, K, Compare>::EqualNodes(const Node* left, const Node* right,
                                       bool (*equal)(const T&, const T&)) const
 {
     if (left == nullptr || right == nullptr) { return left == right; }
@@ -609,8 +613,8 @@ bool BinarySearchTree<T, K>::EqualNodes(const Node* left, const Node* right,
            this->EqualNodes(left->right.get(), right->right.get(), equal);
 }
 
-template<typename T, typename K>
-bool BinarySearchTree<T, K>::ContainsSubtree(const BinarySearchTree<T, K>& subtree,
+template<typename T, typename K, typename Compare>
+bool BinarySearchTree<T, K, Compare>::ContainsSubtree(const BinarySearchTree<T, K, Compare>& subtree,
                                            bool (*equal)(const T&, const T&)) const
 {
     if (equal == nullptr) { throw std::invalid_argument("BinarySearchTree::ContainsSubtree: null equality function"); }
@@ -619,15 +623,15 @@ bool BinarySearchTree<T, K>::ContainsSubtree(const BinarySearchTree<T, K>& subtr
     return this->EqualNodes(this->FindNode(subtree.root->key), subtree.root.get(), equal);
 }
 
-template<typename T, typename K>
-std::unique_ptr<Tree<T, K>> BinarySearchTree<T, K>::Map(T (*func)(const T&)) const
+template<typename T, typename K, typename Compare>
+std::unique_ptr<Tree<T, K>> BinarySearchTree<T, K, Compare>::Map(T (*func)(const T&)) const
 {
     if (func == nullptr)
     {
         throw std::invalid_argument("BinarySearchTree::Map: null function");
     }
 
-    std::unique_ptr<Tree<T, K>> result = std::make_unique<BinarySearchTree<T, K>>(this->compare);
+    std::unique_ptr<Tree<T, K>> result = std::make_unique<BinarySearchTree<T, K, Compare>>(this->compare);
     Enumerator enumerator(*this);
     while (enumerator.MoveNext())
     {
@@ -637,15 +641,15 @@ std::unique_ptr<Tree<T, K>> BinarySearchTree<T, K>::Map(T (*func)(const T&)) con
     return result;
 }
 
-template<typename T, typename K>
-std::unique_ptr<Tree<T, K>> BinarySearchTree<T, K>::Where(bool (*predicate)(const T&)) const
+template<typename T, typename K, typename Compare>
+std::unique_ptr<Tree<T, K>> BinarySearchTree<T, K, Compare>::Where(bool (*predicate)(const T&)) const
 {
     if (predicate == nullptr)
     {
         throw std::invalid_argument("BinarySearchTree::Where: null predicate");
     }
 
-    std::unique_ptr<Tree<T, K>> result = std::make_unique<BinarySearchTree<T, K>>(this->compare);
+    std::unique_ptr<Tree<T, K>> result = std::make_unique<BinarySearchTree<T, K, Compare>>(this->compare);
     Enumerator enumerator(*this);
     while (enumerator.MoveNext())
     {
@@ -657,8 +661,8 @@ std::unique_ptr<Tree<T, K>> BinarySearchTree<T, K>::Where(bool (*predicate)(cons
     return result;
 }
 
-template<typename T, typename K>
-T BinarySearchTree<T, K>::Reduce(T (*func)(const T&, const T&), const T& startValue) const
+template<typename T, typename K, typename Compare>
+T BinarySearchTree<T, K, Compare>::Reduce(T (*func)(const T&, const T&), const T& startValue) const
 {
     if (func == nullptr)
     {
@@ -674,8 +678,8 @@ T BinarySearchTree<T, K>::Reduce(T (*func)(const T&, const T&), const T& startVa
     return result;
 }
 
-template<typename T, typename K>
-BinarySearchTree<T, K>::Enumerator::Enumerator(const BinarySearchTree<T, K>& tree, TraversalOrder order)
+template<typename T, typename K, typename Compare>
+BinarySearchTree<T, K, Compare>::Enumerator::Enumerator(const BinarySearchTree<T, K, Compare>& tree, TraversalOrder order)
     : current(nullptr), tree(tree), expectedVersion(tree.version)
 {
     switch (order)
@@ -707,8 +711,8 @@ BinarySearchTree<T, K>::Enumerator::Enumerator(const BinarySearchTree<T, K>& tre
     }
 }
 
-template<typename T, typename K>
-void BinarySearchTree<T, K>::Enumerator::CheckVersion() const
+template<typename T, typename K, typename Compare>
+void BinarySearchTree<T, K, Compare>::Enumerator::CheckVersion() const
 {
     if (this->tree.version != this->expectedVersion)
     {
@@ -716,8 +720,8 @@ void BinarySearchTree<T, K>::Enumerator::CheckVersion() const
     }
 }
 
-template<typename T, typename K>
-void BinarySearchTree<T, K>::Enumerator::CheckCurrent() const
+template<typename T, typename K, typename Compare>
+void BinarySearchTree<T, K, Compare>::Enumerator::CheckCurrent() const
 {
     this->CheckVersion();
     if (this->current == nullptr)
@@ -726,8 +730,8 @@ void BinarySearchTree<T, K>::Enumerator::CheckCurrent() const
     }
 }
 
-template<typename T, typename K>
-bool BinarySearchTree<T, K>::Enumerator::MoveNext()
+template<typename T, typename K, typename Compare>
+bool BinarySearchTree<T, K, Compare>::Enumerator::MoveNext()
 {
     this->CheckVersion();
     this->current = nullptr;
@@ -765,15 +769,15 @@ bool BinarySearchTree<T, K>::Enumerator::MoveNext()
     return false;
 }
 
-template<typename T, typename K>
-const T& BinarySearchTree<T, K>::Enumerator::GetCurrent() const
+template<typename T, typename K, typename Compare>
+const T& BinarySearchTree<T, K, Compare>::Enumerator::GetCurrent() const
 {
     this->CheckCurrent();
     return this->current->data;
 }
 
-template<typename T, typename K>
-const K& BinarySearchTree<T, K>::Enumerator::GetCurrentKey() const
+template<typename T, typename K, typename Compare>
+const K& BinarySearchTree<T, K, Compare>::Enumerator::GetCurrentKey() const
 {
     this->CheckCurrent();
     return this->current->key;

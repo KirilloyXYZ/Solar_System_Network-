@@ -7,7 +7,7 @@ inline void TestSimulation()
     Config cfg; cfg.rate=0;
     auto create=[&]{
         auto sim=std::make_unique<Simulator>(cfg,false);
-        sim->net.horizon=3600;
+        sim->net.SetForecast(3600);
         sim->net.Add("A",{3,0,0,1000});
         sim->net.Add("B",{3,2,0,1000});
         sim->net.Add("C",{3,4,0,1000});
@@ -45,8 +45,17 @@ inline void TestSimulation()
     Check(wait->active && wait->active->actor==2,"Yield");
     wait->Step(); wait->Step();
     Check(wait->now==10,"Advance to event");
+    auto charging=create();
+    StationSettings empty=charging->net.Get(1);
+    empty.charge=0; empty.area=0; empty.independent=20;
+    charging->net.ConfigureStation(1,empty);
+    Request urgent; urgent.client=1; urgent.worker=2; urgent.expires=10;
+    auto urgentId=charging->Submit(urgent);
+    for (int i=0;i<48 && charging->now<10 && !std::isfinite(charging->protocol.Lookup(urgentId).delivered);++i)
+        charging->Step();
+    Check(charging->protocol.Lookup(urgentId).delivered<10,"Controller schedules a depleted sender before expiry");
     auto loss=create();
-    auto file=loss->protocol.Import(loss->net.Get(1),"binary",std::string(10000,'x'));
+    auto file=loss->ImportFile(1,"binary",std::string(10000,'x'));
     loss->protocol.timeout=30;
     auto task=loss->SendFile(1,2,file,400);
     for (int i=0;i<20;++i)
@@ -61,11 +70,74 @@ inline void TestSimulation()
     Check(loss->protocol.metrics.errors==1 && loss->protocol.Lookup(task).delivered==INFINITY,"Lost frame");
     for (int i=0;i<100 && loss->protocol.Lookup(task).delivered==INFINITY;i++) loss->Step();
     Check(loss->protocol.Lookup(task).bytes==10000,"Repair missing block");
+    // Short transmission, long propagation: turning off TX must not erase bytes in flight.
+    auto flight=std::make_unique<Simulator>(cfg);
+    r.client=1; r.worker=2; r.science=Kind::Telemetry;
+    flight->Submit(r); flight->Step();
+    Check(flight->active.has_value(),"Transmission started");
+    flight->Step();
+    auto hop=flight->active->hop;
+    Check(flight->now==hop.tx.end && hop.rx.begin>flight->now,"Bytes in flight");
+    flight->Trigger({Hazard::Terminal,0,600,1,hop.from});
+    while (flight->active) flight->Step();
+    auto& finished=flight->history.Get(0);
+    Check(!finished.broken && finished.received==finished.emitted && finished.received>0,"Signal survived TX failure");
+
+    auto interrupted=std::make_unique<Simulator>(cfg);
+    interrupted->Submit(r);
+    interrupted->Trigger({Hazard::Noise,0,0.0003,0});
+    interrupted->Step(); interrupted->Step();
+    Check(interrupted->active && interrupted->active->emitted>0 &&
+          interrupted->active->emitted<interrupted->active->frame.size(),"Partial emission");
+    interrupted->Trigger({Hazard::Terminal,0,600,1,interrupted->active->hop.from});
+    while (interrupted->active) interrupted->Step();
+    auto& partial=interrupted->history.Get(0);
+    Check(partial.broken && partial.received==partial.emitted && partial.received>0,"In-flight prefix arrived");
+
+    auto reserved=create();
+    auto settings=static_cast<StationSettings>(reserved->net.Get(1));
+    settings.memory=Job{}.Size();
+    reserved->net.ConfigureStation(1,settings);
+    reserved->Submit(r); reserved->Step();
+    Check(reserved->active && !reserved->net.Get(1).Free(),"Sender keeps retry memory");
+    CheckThrows<std::runtime_error>([&]{reserved->ImportFile(1,"extra","x");});
+    while (reserved->active) reserved->Step();
+    Check(reserved->net.Get(1).Free()==settings.memory,"Sender releases retry memory");
+
+    auto risk=create();
+    auto source=risk->net.Sources()[2]; source.perDay=1000; source.target=2;
+    risk->ConfigureSource(2,source);
+    Plan plan;
+    Hop link; link.from=1; link.to=2; link.tx={0,10}; link.rx={1,11}; link.ber=.001;
+    plan.hops.Append(link);
+    auto hazard=Probability(risk->net,plan,0,100,false);
+    risk->SetAutomatic(false);
+    auto bitsOnly=Probability(risk->net,plan,0,100,false);
+    Check(hazard<bitsOnly && std::abs(bitsOnly-std::pow(.999,100))<1e-10,"Automatic risk switch");
+    // Neither storm effect alone breaks this link. Only their common active time counts.
+    auto storm=create();
+    const double t=400000;
+    auto& net=storm->net;
+    auto a=net.Environment().Position(net.Get(1).site,t), b=net.Environment().Position(net.Get(2).site,t);
+    StationSettings radio=net.Get(1);
+    auto usable=[&](double loss){
+        return EvaluateRadio(net.GetMode(0),radio.gain+net.Get(2).gain,net.Get(2).noiseK,(a-b).Length(),loss).usable;
+    };
+    while (usable(55)) --radio.gain;
+    Check(usable(35),"Storm threshold fixture");
+    net.ConfigureStation(1,radio);
+    auto profile=net.Sources()[0];
+    profile.perDay=1; profile.duration=std::abs(StormDelay(a,b,true)-StormDelay(a,b,false))+1000;
+    storm->ConfigureSource(0,profile);
+    Hop exposure; exposure.from=1; exposure.to=2; exposure.tx=exposure.rx={t,t+1};
+    Plan correlated; correlated.hops.Append(exposure);
+    Check(std::abs(Probability(net,correlated,0,8,false)-std::exp(-1001./Day))<1e-9,
+          "Overlapping effects from one storm counted once");
     auto demo=std::make_unique<Simulator>(cfg);
     r.client=1; r.worker=2; r.science=Kind::Telemetry;
     auto request=demo->Submit(r);
     for (int i=0;i<500 && !std::isfinite(demo->protocol.Lookup(request).delivered);i++) demo->Step();
     auto& result=demo->protocol.Lookup(request);
-    std::cout<<"Earth-Mars "<<result.delivered<<" s, "<<result.bytes<<" bytes, "<<demo->protocol.metrics.frames<<" frames\\n";
+    std::cout<<"Earth-Mars "<<result.delivered<<" s, "<<result.bytes<<" bytes, "<<demo->protocol.metrics.frames<<" frames\n";
     Check(result.bytes>0,"Earth-Mars round trip");
 }

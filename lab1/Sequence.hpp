@@ -11,7 +11,7 @@ public:
 
     virtual const T& Get(std::size_t index) const = 0;
     virtual std::size_t GetLength() const = 0;
-    virtual void Append(const T& value) = 0;
+    virtual void Append(T value) = 0;
     virtual void RemoveAt(std::size_t index) = 0;
 };
 

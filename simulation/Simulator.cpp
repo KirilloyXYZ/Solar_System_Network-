@@ -1,10 +1,12 @@
 #include "Simulator.hpp"
+#include "StationController.hpp"
+#include "../network/Science.hpp"
 #include <sstream>
 
 namespace solar
 {
 Simulator::Simulator(const Config& config,bool demo)
-    :errors(config.errors),net(config.date),policy(config.policy)
+    :executor(config.errors),net(config.date),policy(config.policy)
 {
     for (unsigned i=0;i<generators.size();++i)
     {
@@ -24,7 +26,7 @@ Simulator::Simulator(const Config& config,bool demo)
             state.p.z+=radius;
             state.v.x+=sqrt(Bodies[body].mu/radius);
             int ship=net.world.Launch(body==3 ? "Орбита Земли":"Орбита Марса",state,.01,0,false);
-            auto& s=net.Get(net.Add(body==3 ? "Релей-1":"Релей-2",{ship}));
+            auto& s=net.MutableStation(net.Add(body==3 ? "Релей-1":"Релей-2",{ship}));
             s.science=false;
         }
     }
@@ -49,7 +51,7 @@ void Simulator::Log(std::string text)
 void Simulator::Schedule(int k)
 {
     auto rate=net.sources.at(k).perDay;
-    nextEvent[k]=automatic && rate>0 ? now+std::exponential_distribution<double>(rate/Day)(generators[k]) : INFINITY;
+    nextEvent[k]=net.automatic && rate>0 ? now+std::exponential_distribution<double>(rate/Day)(generators[k]) : INFINITY;
 }
 
 void Simulator::RatesChanged()
@@ -58,15 +60,31 @@ void Simulator::RatesChanged()
     Changed();
 }
 
+static bool ValidSource(const Network& n,const Source& source)
+{
+    return unsigned(source.kind)<=unsigned(Hazard::Power) && source.band>=-1 && source.band<n.ModeCount() &&
+           source.target>=0 && source.perDay>=0 && source.duration>0 && source.strength>=0 && source.radius>=0 &&
+           std::isfinite(source.perDay+source.duration+source.strength+source.radius);
+}
+
+void Simulator::ConfigureSource(int id,Source source)
+{
+    if (source.kind!=net.sources.at(id).kind || !ValidSource(net,source))
+        throw std::invalid_argument("Параметры источника");
+    bool rateChanged=net.sources.at(id).perDay!=source.perDay;
+    net.sources.at(id)=source;
+    if (rateChanged) Schedule(id);
+    Changed();
+}
+
 void Simulator::Changed()
 {
     net.Invalidate();
-    for (auto& s:net.stations) for (auto& j:s.queue) j.wake=now;
 }
 
 void Simulator::Trigger(Source source)
 {
-    if (!(source.duration>0) || source.strength<0) throw std::invalid_argument("Параметры воздействия");
+    if (!ValidSource(net,source)) throw std::invalid_argument("Параметры воздействия");
     net.events.Append({episode++,source,now});
     static const char* names[]={"Солнечная буря","Радиопомеха","Отказ терминала","Сбой питания"};
     Log(names[int(source.kind)]);
@@ -130,7 +148,7 @@ bool Simulator::Start(Station& s)
 {
     auto& q=s.queue;
     if (!q.GetLength()) return false;
-    if (!net.Online(s.id,now) || s.charge<=0)
+    if (!net.Online(s.id,now))
     {
         s.decision="Станция недоступна";
         for (auto& j:q) if (j.wake<=now) j.wake=std::min(now+120,net.NextChange(now));
@@ -138,36 +156,16 @@ bool Simulator::Start(Station& s)
     }
     for (std::size_t pass=0;pass<q.GetLength();++pass)
     {
-        std::size_t index=q.GetLength();
-        auto priority=[&](const Job& j){return j.request.priority+floor((now-j.since)/600);};
-        for (std::size_t i=0;i<q.GetLength();++i)
-        {
-            auto& j=q.Get(i);
-            if (j.wake>now) continue;
-            if (index==q.GetLength() || priority(j)>priority(q.Get(index)) ||
-                (priority(j)==priority(q.Get(index)) && j.request.deadline<q.Get(index).request.deadline))
-                index=i;
-        }
-        if (index==q.GetLength()) return false;
+        auto action=StationController::Select(s,net,now,policy);
+        if (!action) return false;
+        auto index=action->index;
         auto& j=q.Get(index);
         Attempt op;
         op.actor=s.id; op.start=now;
-        if (j.Local())
+        op.hop=action->hop;
+        if (!j.Local())
         {
-            bool photo=j.kind==Kind::Camera;
-            double dt=photo ? 5 : 1;
-            bool ok=false;
-            if (now+dt>net.world.Limit()) return false;
-            net.Charge(s.id,s.charge,now,now+dt,20,&ok);
-            if (!ok || (j.kind!=Kind::Fetch && !s.science)) { Retry(s,j,"Прибор недоступен"); continue; }
-            if (s.Free()<(photo ? 57615u : j.kind==Kind::Telemetry ? 512u : 0u))
-                { Retry(s,j,"Нет места для результата"); continue; }
-            if (j.kind==Kind::Fetch && !s.Find(j.request.file)) { Retry(s,j,"Нет версии файла"); continue; }
-            op.finish=now+dt; s.decision=KindName(j.kind);
-        }
-        else
-        {
-            s.last=Decide(net,j,s.id,now,policy);
+            s.last=std::move(action->choice);
             s.decision=s.last.reason;
             if (s.last.selected<0)
             {
@@ -175,124 +173,41 @@ bool Simulator::Start(Station& s)
                 Retry(s,j,s.last.reason);
                 continue;
             }
-            op.hop=s.last.alternatives.Get(s.last.selected).hops.Get(0);
-            if (op.hop.tx.begin>now)
-            {
-                j.wake=op.hop.tx.begin;
-                continue;
-            }
-            std::string error;
-            if (!net.CanStart(op.hop,j.Size(),now,error)) { Retry(s,j,error); continue; }
-            op.finish=op.hop.ready;
-            op.frame=Encode(j);
-            op.crc=Crc32c(op.frame);
-            ++protocol.metrics.frames;
+            if (op.hop.tx.begin>now) { j.wake=op.hop.tx.begin; continue; }
         }
+        else s.decision=KindName(j.kind);
+        std::string reason;
+        if (!executor.Prepare(net,s,j,now,op,reason)) { Retry(s,j,reason); continue; }
         if (op.finish>j.request.expires) { j.wake=j.request.expires; continue; }
-        protocol.metrics.wait+=now-j.since;
         op.job=j;
         q.RemoveAt(index);
-        active=std::move(op);
+        if (!op.job.Local()) ++protocol.metrics.frames;
+        protocol.metrics.wait+=now-op.job.since;
+        executor.Start(net,std::move(op));
         Log(s.name+" · "+KindName(active->job.kind)+" №"+std::to_string(active->job.request.id));
         return true;
     }
     return false;
 }
 
-static double Overlap(Interval a,double start,double end)
-{
-    return std::max(0.,std::min(a.end,end)-std::max(a.begin,start));
-}
-
-void Simulator::Advance(double t)
-{
-    auto& stats=protocol.metrics;
-    for (auto& s:net.stations)
-    {
-        Interval work{};
-        double power=0;
-        if (active)
-        {
-            auto& op=*active;
-            auto& h=op.hop;
-            if (op.job.Local() && op.actor==s.id) { work={op.start,op.finish}; power=20; }
-            if (s.id==h.from) { work=h.tx; power=net.modes[h.mode].transmit; }
-            if (s.id==h.to) { work=h.rx; power=net.modes[h.mode].receive; }
-        }
-        double start=std::clamp(work.begin,now,t),end=std::clamp(work.end,now,t);
-        s.charge=net.Charge(s.id,s.charge,now,start);
-        if (start<end)
-        {
-            bool ok;
-            s.charge=net.Charge(s.id,s.charge,start,end,power,&ok);
-            stats.joules+=power*(end-start);
-            if (!ok || !net.Online(s.id,(start+end)/2))
-            {
-                active->broken=true;
-                active->reason="Срыв операции";
-            }
-        }
-        s.charge=net.Charge(s.id,s.charge,end,t);
-    }
-    if (active && !active->job.Local())
-    {
-        auto& op=*active;
-        auto& h=op.hop;
-        auto advance=[&](Interval span,bool tx){
-            double dt=Overlap(span,now,t);
-            if (dt<=0) return;
-            auto& done=tx ? op.emitted : op.received;
-            double mid=std::max(now,span.begin)+dt*.5;
-            auto link=net.Link(h.from,h.to,h.mode,mid);
-            if (!link.usable || op.broken)
-            {
-                if (tx) op.reason="Обрыв излучения";
-                else if (op.reason.empty()) op.reason="Обрыв приёма";
-                op.broken=true;
-                return;
-            }
-            std::size_t limit=t>=span.end ? op.frame.size() :
-                std::size_t(op.frame.size()*(t-span.begin)/(span.end-span.begin));
-            if (!tx) limit=std::min(limit,op.emitted);
-            if (limit<=done) return;
-            if (!tx && link.ber>0)
-            {
-                std::geometric_distribution<std::uint64_t> skip(link.ber);
-                for (auto bit=skip(errors);bit<(limit-done)*8;bit+=1+skip(errors))
-                    op.frame[done+bit/8]^=char(1u<<(bit%8));
-            }
-            (tx ? stats.emitted : stats.received)+=limit-done;
-            done=limit;
-        };
-        advance(h.tx,true);
-        advance(h.rx,false);
-    }
-    now=t;
-}
-
 void Simulator::Finish()
 {
-    Attempt op=std::move(*active);
-    active.reset();
-    auto& s=net.Get(op.actor);
+    Attempt op=executor.Finish(net);
+    auto& s=net.MutableStation(op.actor);
     auto& j=op.job;
     if (j.Local())
     {
         if (!op.broken) protocol.Execute(net,s,j.request,now);
     }
-    else
+    else if (!op.broken)
     {
-        if (op.received!=op.frame.size() || Crc32c(op.frame)!=op.crc)
+        auto message=Decode(op.frame);
+        if (message)
         {
-            op.broken=true;
-            if (op.reason.empty()) op.reason="Ошибка CRC-32C";
+            message->visited.Append(op.actor);
+            protocol.Receive(net.MutableStation(op.hop.to),std::move(*message),now);
         }
-        if (!op.broken)
-        {
-            j.visited.Append(op.actor);
-            j.bytes=op.frame.substr(88);
-            protocol.Receive(net.Get(op.hop.to),j,now);
-        }
+        else { op.broken=true; op.reason="Ошибка формата кадра или CRC-32C"; }
     }
     if (op.broken)
     {
@@ -333,6 +248,8 @@ void Simulator::Step()
         next=std::min(next,active->finish);
         auto& h=active->hop;
         for (double edge:{h.tx.end,h.rx.begin,h.rx.end}) if (edge>now) next=std::min(next,edge);
+        if (!active->job.Local() && (now<h.tx.end || (now>=h.rx.begin && now<h.rx.end)))
+            next=net.NextProbe(h.from,h.to,now,next);
     }
     else
     {
@@ -345,7 +262,8 @@ void Simulator::Step()
     }
     for (auto& e:net.events) if (e.start+e.source.duration>now) next=std::min(next,e.start+e.source.duration);
     if (next<=now) throw std::logic_error("Время не продвигается");
-    Advance(next);
+    executor.Advance(net,protocol.metrics,now,next);
+    now=next;
     if (active && now>=active->finish) Finish();
     for (int i=0;i<4;++i) if (now>=nextEvent[i]) { Trigger(net.sources[i]); Schedule(i); }
 }

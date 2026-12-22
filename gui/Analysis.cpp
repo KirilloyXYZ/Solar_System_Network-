@@ -11,17 +11,23 @@ void GuiApp::Decisions()
     Heading("Решения станции");
     PickStation("Станция",selected);
     auto& st=n.Get(selected);
-    int strategy=int(sim->policy.strategy);
-    if (ui::Combo("Стратегия",&strategy,Variants,4))
+    const auto& strategy=StrategyById(sim->policy.strategy);
+    if (ui::BeginCombo("Стратегия",strategy.name))
     {
-        sim->policy.strategy=Strategy(strategy);
-        pending=[this]{sim->Changed();};
+        for (auto& option:Strategies())
+            if (ui::Selectable(option.name,sim->policy.strategy==option.id))
+            {
+                sim->policy.strategy=option.id;
+                pending=[this]{sim->Changed();};
+            }
+        ui::EndCombo();
     }
-    if (strategy==3)
+    if (strategy.usesRisk)
     {
-        if (ui::InputDouble("Штраф, с",&sim->policy.alpha,60,600,"%.0f"))
-            sim->policy.alpha=std::clamp(sim->policy.alpha,0.,1e7);
-        ui::Checkbox("Риск только первого перехода",&sim->policy.firstOnly);
+        bool edited=ui::InputDouble("Штраф, с",&sim->policy.alpha,60,600,"%.0f");
+        if (edited) sim->policy.alpha=std::clamp(sim->policy.alpha,0.,1e7);
+        edited|=ui::Checkbox("Риск только первого перехода",&sim->policy.firstOnly);
+        if (edited) sim->Changed();
     }
     ui::Separator();
     Overline("ОЧЕРЕДЬ");
@@ -48,7 +54,7 @@ void GuiApp::Decisions()
         {
             for (auto& h:p.hops)
             {
-                ui::Text("%d > %d   %s",h.from,h.to,h.mode ? "Экономичный":"Быстрый");
+                ui::Text("%d > %d   %s",h.from,h.to,n.GetMode(h.mode).name.c_str());
                 ui::Text("TX %.3f–%.3f с",h.tx.begin,h.tx.end);
                 ui::Text("RX %.3f–%.3f с",h.rx.begin,h.rx.end);
                 ui::Text("Готовность %.3f с",h.ready);
@@ -63,21 +69,21 @@ void GuiApp::Decisions()
 void GuiApp::Comparison()
 {
     Heading("Сравнение стратегий");
-    Note("Земля запрашивает у Марса снимок и две телеметрии. Для каждого прогона сеть создаётся заново с настройками вкладки «Сценарий».");
+    ui::Combo("Эксперимент",&trialScenario,TrialNames,int(std::size(TrialNames)));
     ui::Text("Среда %u    Ошибки %u",config.environment,config.errors);
-    ui::Text("Штраф %.0f с    Ретрансляторы %s",sim->policy.alpha,config.relay ? "да" : "нет");
+    ui::Text("Штраф %.0f с    Ретрансляторы %s",sim->policy.alpha,(trialScenario!=int(TrialScenario::EarthMars) || config.relay) ? "да" : "нет");
     if (experiment && !experiment->Done())
     {
         ui::ProgressBar(float(experiment->Progress()),{-1,14});
         if (ui::Button("Остановить сравнение")) experiment.reset();
     }
-    else if (Primary("Выполнить шесть прогонов",{-1,0}))
+    else if (Primary("Сравнить стратегии",{-1,0}))
     {
         running=false;
         pending=[this]{
             Config test=config;
             test.policy.alpha=sim->policy.alpha;
-            experiment=std::make_unique<Experiment>(test);
+            experiment=std::make_unique<Experiment>(test,TrialScenario(trialScenario));
         };
     }
     if (!experiment) return;
@@ -93,7 +99,7 @@ void GuiApp::Comparison()
     for (auto& r:experiment->rows)
     {
         ui::Separator();
-        ui::TextColored(Tint(Blue),"%s",Variants[r.variant]);
+        ui::TextColored(Tint(Blue),"%s",experiment->VariantName(r.variant).c_str());
         ui::Text("В срок %d из %d   ·   %.1f%%",r.onTime,r.total,r.Success());
         ui::ProgressBar(float(r.Success()/100),{-1,6},"");
         if (std::isfinite(r.Mean())) ui::Text("Среднее время %.1f с",r.Mean());
@@ -107,7 +113,7 @@ void GuiApp::Setup()
 {
     Heading("Новый сценарий");
     Note("Эфемериды охватывают 2027 год. Начало сценария задаётся с 1 января по 30 декабря.");
-    ui::InputText("Дата",date,sizeof(date));
+    ui::InputText("Дата TDB",date,sizeof(date));
     ui::InputScalar("Среда",ImGuiDataType_U32,&config.environment);
     ui::InputScalar("Ошибки",ImGuiDataType_U32,&config.errors);
     if (ui::InputDouble("Частота, x",&config.rate,.1,1,"%.2f"))
@@ -115,7 +121,7 @@ void GuiApp::Setup()
     if (ui::InputDouble("Батарея, x",&config.battery,.1,1,"%.3f"))
         config.battery=std::clamp(config.battery,.001,20.);
     ui::Checkbox("Два ретранслятора",&config.relay);
-    Note("Сравнение использует эти параметры и начальную конфигурацию Земля–Марс. Изменения текущей сети в прогоны не переносятся.");
+    Note("Сравнение начинает каждый прогон с выбранного сценария. В двух сценариях с альтернативными маршрутами участвуют оба ретранслятора.");
     if (Primary("Начать заново")) ui::OpenPopup("Новый сценарий");
     if (ui::BeginPopup("Новый сценарий"))
     {
@@ -128,8 +134,8 @@ void GuiApp::Setup()
     ui::Separator();
     Overline("ТЕКУЩАЯ СЕТЬ");
     auto& s=*sim;
-    ui::Text("%zu вершин     %zu дуг",s.net.graph.GetVertexCount(),s.net.graph.GetArcCount());
-    ui::Text("Время %.2f с     Версия %llu",s.now,(unsigned long long)s.net.graph.GetVersion());
+    ui::Text("%zu вершин     %zu дуг",s.net.Topology().GetVertexCount(),s.net.Topology().GetArcCount());
+    ui::Text("Время %.2f с     Версия %llu",s.now,(unsigned long long)s.net.Topology().GetVersion());
     auto& m=s.protocol.metrics;
     ui::Text("Передано %zu Б    Принято %zu Б",m.emitted,m.received);
     ui::Text("Срывы %d    Повторы %d",m.errors,m.retries);

@@ -18,7 +18,10 @@ struct Measurement
     int failures=0, retries=0, noRoute=0, frames=0;
     std::size_t useful=0;
     double elapsed=0, wait=0, energy=0;
-    std::string date;
+    std::string date,strategy;
+    int scenario=0;
+    bool firstOnly=false;
+    std::size_t emitted=0,received=0;
 
     void Observe(double created,double delivered,double deadline,bool timedOut,std::size_t size)
     {
@@ -40,7 +43,7 @@ struct Measurement
     {
         out<<"variant,date,environment_seed,error_seed,alpha_s,rate_factor,battery_factor,relays,"
               "tasks,on_time,late,expired,pending,on_time_pct,mean_s,queue_wait_s,useful_bytes,"
-              "operation_j,retries,frames,failed_frames,no_route_decisions\n";
+              "operation_j,retries,frames,failed_frames,no_route_decisions,strategy,first_only,scenario,emitted_bytes,received_bytes\n";
     }
     void Write(std::ostream& out) const
     {
@@ -48,7 +51,8 @@ struct Measurement
            <<alpha<<','<<rate<<','<<battery<<','<<relay<<','<<total<<','<<onTime<<','<<late
            <<','<<expired<<','<<pending<<','<<Success()<<',';
         if (std::isfinite(Mean())) out<<Mean();
-        out<<','<<wait<<','<<useful<<','<<energy<<','<<retries<<','<<frames<<','<<failures<<','<<noRoute<<'\n';
+        out<<','<<wait<<','<<useful<<','<<energy<<','<<retries<<','<<frames<<','<<failures<<','<<noRoute
+           <<','<<strategy<<','<<firstOnly<<','<<scenario<<','<<emitted<<','<<received<<'\n';
     }
 };
 }

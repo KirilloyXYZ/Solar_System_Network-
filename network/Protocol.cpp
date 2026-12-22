@@ -1,4 +1,5 @@
 #include "Protocol.hpp"
+#include "Science.hpp"
 #include <CommonCrypto/CommonDigest.h>
 #include <iomanip>
 #include <sstream>
@@ -25,53 +26,6 @@ std::string Sha256(std::string_view bytes)
     return out.str();
 }
 
-std::string Encode(const Job& j)
-{
-    std::string bytes;
-    auto put=[&](auto v){ bytes.append(reinterpret_cast<const char*>(&v),sizeof(v)); };
-    const auto& r=j.request;
-    put(j.kind); put(j.destination); put(j.version); put(j.index); put(r.id); put(r.file);
-    put(r.client); put(r.worker); put(r.target); put(r.science); put(r.priority);
-    put(r.created); put(r.deadline); put(r.expires);
-    bytes.resize(88);
-    bytes+=j.bytes;
-    return bytes;
-}
-
-static std::string Camera(const World& w,Site site,int target,double t)
-{
-    constexpr int width=160,height=120;
-    Vec centre=w.At(target,t).p,view=(w.Position(site,t)-centre).Unit();
-    Vec u=view.Cross(std::abs(view.z)>.98 ? Vec{0,1,0}:Vec{0,0,1}).Unit(),v=view.Cross(u);
-    Vec light=(centre*(-1)).Unit();
-    std::string image="P6\n160 120\n255\n";
-    for (int y=0;y<height;++y) for (int x=0;x<width;++x)
-    {
-        double a=(x-80)/53.,b=(y-60)/53.,r=a*a+b*b;
-        if (r>1) { image.append("\x04\x08\x13",3); continue; }
-        auto normal=u*a+v*b+view*sqrt(1-r);
-        double shade=.05+.89*std::max(0.,normal.Dot(light));
-        double bands=sin(normal.z*44+2*sin(normal.x*7)+target);
-        double base=160+30*bands+20*sin(normal.y*29+normal.x*17);
-        for (double value:{target==4 ? 240.:base,base*.87,target==3 ? 245.:base*.72})
-            image.push_back(char(int(value*shade)));
-    }
-    return image;
-}
-
-static std::string Telemetry(const Network& n,const Station& s,double t)
-{
-    auto p=n.world.Position(s.site,t);
-    double delta=std::min(1.,n.world.Limit()-t);
-    auto v=delta>0 ? (n.world.Position(s.site,t+delta)-p)*(1/delta) : n.world.At(s.site.body,t).v;
-    std::ostringstream out;
-    out<<"tdb,station,x_km,y_km,z_km,vx_kms,vy_kms,vz_kms,charge_J,generation_W,free_bytes,episodes\n"
-       <<std::setprecision(13)<<Calendar(n.world.epoch+t)<<','<<s.id<<','<<p.x<<','<<p.y<<','<<p.z
-       <<','<<v.x<<','<<v.y<<','<<v.z<<','<<s.charge<<','<<n.Generation(s.id,t)<<','<<s.Free()<<','
-       <<n.events.GetLength()<<'\n';
-    return out.str();
-}
-
 Result& Protocol::Lookup(Id id)
 {
     for (auto& r:results) if (r.request.id==id) return r;
@@ -88,30 +42,32 @@ Job Protocol::Message(Kind k,const Request& r,Address to,double t,Id version) co
 
 Id Protocol::Submit(Network& n,Request r,double t,bool local)
 {
-    auto& client=n.Get(r.client);
-    auto& worker=n.Get(r.worker);
+    auto& client=n.MutableStation(r.client);
+    auto& worker=n.MutableStation(r.worker);
     if (!worker.science && r.science!=Kind::Fetch) throw std::invalid_argument("Нет прибора");
-    if (r.science>Kind::Fetch || r.target<0 || r.target>=n.world.Count() || r.expires<=t)
+    if ((r.science!=Kind::Telemetry && r.science!=Kind::Camera && r.science!=Kind::Fetch) || !std::isfinite(r.expires) || std::isnan(r.deadline) || r.target<0 || r.target>=n.world.Count() || r.expires<=t)
         throw std::invalid_argument("Проверьте параметры задания");
-    r.id=nextTask++; r.created=t;
+    r.id=nextTask; r.created=t;
     bool remote=!local && client.id!=worker.id;
     auto j=Message(remote ? Kind::Command : r.science,r,r.worker,t);
     if (remote && client.Free()<j.Size()) throw std::runtime_error("Нет памяти для команды");
     (local ? worker : client).queue.Append(j);
-    results.Append({r});
+    try { results.Append({r}); }
+    catch (...) { auto& q=(local ? worker : client).queue; q.RemoveAt(q.GetLength()-1); throw; }
+    ++nextTask;
     return r.id;
 }
 
 Id Protocol::Import(Station& s,std::string name,std::string bytes,Id task)
 {
     if (s.Free()<bytes.size()) throw std::runtime_error("Недостаточно памяти для файла");
-    File f{nextFile++,std::move(name),std::move(bytes),{},task};
+    File f{nextFile,std::move(name),std::move(bytes),{},task};
     f.hash=Sha256(f.bytes);
-    s.files.Append(f);
-    return f.id;
+    s.files.Append(std::move(f));
+    return nextFile++;
 }
 
-static std::size_t Blocks(std::size_t size) { return (size+BlockSize-1)/BlockSize; }
+static std::size_t Blocks(std::size_t size) { return size/BlockSize+(size%BlockSize!=0); }
 
 void Protocol::Manifest(Station& s,Outbox& box,double t)
 {
@@ -146,26 +102,40 @@ void Protocol::Execute(Network& n,Station& s,const Request& r,double t)
 {
     auto& result=Lookup(r.id);
     if (std::isfinite(result.executed)) return;
-    Id version=r.file;
-    auto name=std::to_string(r.id);
-    if (r.science==Kind::Camera)
-        version=Import(s,"image-"+name+".ppm",Camera(n.world,s.site,r.target,t),r.id);
-    if (r.science==Kind::Telemetry)
-        version=Import(s,"telemetry-"+name+".csv",Telemetry(n,s,t),r.id);
-    auto f=s.Find(version);
-    if (!f) throw std::invalid_argument("Файл отсутствует у исполнителя");
-    result.executed=t;
-    if (s.id==r.client)
+    auto fileCount=s.files.GetLength();
+    auto queued=s.queue.GetLength();
+    try
     {
-        result.delivered=t; result.bytes=f->bytes.size();
-        return;
+        Id version=r.file;
+        auto name=std::to_string(r.id);
+        if (r.science==Kind::Camera)
+            version=Import(s,"image-"+name+".ppm",Camera(n.world,s.site,r.target,t),r.id);
+        if (r.science==Kind::Telemetry)
+            version=Import(s,"telemetry-"+name+".csv",Telemetry(n,s,t),r.id);
+        auto file=s.Find(version);
+        if (!file) throw std::invalid_argument("Файл отсутствует у исполнителя");
+        if (s.id==r.client)
+        {
+            result.delivered=t;
+            result.bytes=file->bytes.size();
+        }
+        else
+        {
+            Outbox box;
+            box.request=r; box.version=version;
+            for (std::size_t i=0;i<Blocks(file->bytes.size());++i) box.pending.Append(i);
+            Manifest(s,box,t);
+            Fill(s,box,t);
+            s.sent.Append(std::move(box));
+        }
+        result.executed=t;
     }
-    Outbox box;
-    box.request=r; box.version=version;
-    for (std::size_t i=0;i<Blocks(f->bytes.size());++i) box.pending.Append(i);
-    Manifest(s,box,t);
-    Fill(s,box,t);
-    s.sent.Append(box);
+    catch (...)
+    {
+        while (s.queue.GetLength()>queued) s.queue.RemoveAt(s.queue.GetLength()-1);
+        if (s.files.GetLength()>fileCount) s.files.RemoveAt(fileCount);
+        throw;
+    }
 }
 
 void Protocol::Complete(Station& s,Assembly& a,double t)
@@ -201,7 +171,8 @@ void Protocol::Complete(Station& s,Assembly& a,double t)
 void Protocol::Receive(Station& s,Job j,double t)
 {
     const auto& r=j.request;
-    if (t>r.expires) return;
+    // A final block verified exactly at expiry may complete; no new work starts then.
+    if (t>r.expires || (t==r.expires && j.kind!=Kind::Block && j.kind!=Kind::Ack)) return;
     if (s.id!=j.destination)
     {
         j.since=j.wake=t;
@@ -210,13 +181,14 @@ void Protocol::Receive(Station& s,Job j,double t)
     }
     if (j.kind==Kind::Command)
     {
-        for (auto id:s.commands) if (id==r.id)
+        for (auto id:s.commands) if (id.id==r.id)
         {
-            for (auto& box:s.sent) if (box.request.id==id) Manifest(s,box,t);
+            for (auto& box:s.sent) if (box.request.id==id.id) Manifest(s,box,t);
             return;
         }
-        s.commands.Append(r.id);
-        s.queue.Append(Message(r.science,r,s.id,t));
+        s.commands.Append({r.id,r.expires});
+        try { s.queue.Append(Message(r.science,r,s.id,t)); }
+        catch (...) { s.commands.RemoveAt(s.commands.GetLength()-1); throw; }
         return;
     }
     if (j.kind==Kind::Ack || j.kind==Kind::Missing)
@@ -226,8 +198,16 @@ void Protocol::Receive(Station& s,Job j,double t)
             if (j.kind==Kind::Ack) { box.confirmed=true; return; }
             std::istringstream ids(j.bytes);
             std::size_t i;
-            box.pending.Clear(); box.cursor=0;
-            while (ids>>i) if (i<Blocks(s.Find(j.version)->bytes.size())) box.pending.Append(i);
+            const auto* file=s.Find(j.version);
+            if (!file) return;
+            ArraySequence<std::size_t> missing;
+            auto count=Blocks(file->bytes.size());
+            while (ids>>i) if (i<count) missing.Append(i);
+            if (!ids.eof() || !missing.GetLength()) return;
+            std::sort(missing.begin(),missing.end());
+            auto length=std::size_t(std::unique(missing.begin(),missing.end())-missing.begin());
+            while (missing.GetLength()>length) missing.RemoveAt(missing.GetLength()-1);
+            box.pending=std::move(missing); box.cursor=0;
             Fill(s,box,t);
             box.retry=t+timeout;
         }
@@ -253,8 +233,8 @@ void Protocol::Receive(Station& s,Job j,double t)
     a.request=r; a.version=j.version;
     a.bytes.resize(size);
     for (std::size_t i=0;i<count;++i) a.received.Append(false);
-    if (!count) Complete(s,a,t);
-    s.inbox.Append(a);
+    s.inbox.Append(std::move(a));
+    if (!count) Complete(s,s.inbox.Get(s.inbox.GetLength()-1),t);
 }
 
 void Protocol::Maintain(Network& n,double t)
@@ -267,9 +247,12 @@ void Protocol::Maintain(Network& n,double t)
             if (s.queue.Get(i-1).request.expires<=t) s.queue.RemoveAt(i-1);
         for (std::size_t i=s.inbox.GetLength();i>0;--i)
             if (s.inbox.Get(i-1).request.expires<=t) s.inbox.RemoveAt(i-1);
-        for (auto& box:s.sent)
+        for (auto i=s.commands.GetLength();i>0;--i)
+            if (s.commands.Get(i-1).expires<=t) s.commands.RemoveAt(i-1);
+        for (auto i=s.sent.GetLength();i>0;--i)
         {
-            if (box.confirmed || box.request.expires<=t) continue;
+            auto& box=s.sent.Get(i-1);
+            if (box.confirmed || box.request.expires<=t) { s.sent.RemoveAt(i-1); continue; }
             Fill(s,box,t);
             if (box.retry<=t) { Manifest(s,box,t); ++metrics.retries; }
         }

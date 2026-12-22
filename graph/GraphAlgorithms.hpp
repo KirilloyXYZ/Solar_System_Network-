@@ -23,6 +23,8 @@ struct PathResult
 {
     SearchStatus status = SearchStatus::UnknownVertex;
     std::uint64_t version = 0;
+    const void* owner=nullptr;
+    template<class G> bool IsCurrent(const G& g) const { return owner==&g && version==g.GetVersion(); }
     double value = 0;
     ArraySequence<std::shared_ptr<const PathStep<Data>>> steps;
 };
@@ -44,7 +46,9 @@ namespace graph_detail
                             double initial, ArcFilter filter, Rule rule)
     {
         if (!std::isfinite(initial)) { throw std::invalid_argument("Invalid initial time"); }
+        typename G::ReadGuard read(g);
         PathResult<Data> result;
+        result.owner=&g;
         result.version = g.GetVersion();
         auto source = g.FindVertexIndex(from);
         auto goal = g.FindVertexIndex(to);
@@ -72,7 +76,15 @@ namespace graph_detail
             if (current.vertex == *goal) { break; }
             g.ForEachOutgoing(current.vertex, [&](auto arc)
             {
-                auto next = rule(arc, current.value);
+                // A temporal rule may also use data from the selected predecessor.
+                auto next = [&]{
+                    if constexpr (std::is_invocable_v<Rule,decltype(arc),double,const Data*>)
+                    {
+                        const auto& step=previous.Get(current.vertex);
+                        return rule(arc,current.value,step ? &step->transition.data : nullptr);
+                    }
+                    else return rule(arc,current.value);
+                }();
                 if (!next) { return; }
                 if (!std::isfinite(next->start) || !std::isfinite(next->ready) ||
                     next->start < current.value || next->ready < next->start)

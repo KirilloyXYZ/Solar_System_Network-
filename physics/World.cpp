@@ -42,14 +42,16 @@ std::string Calendar(double et)
     return s;
 }
 
+// The scenario editor and telemetry both use the TDB calendar.
+static constexpr double KernelEndTdb=883569600.0;
+
 World::World(const std::string& start):epoch(Epoch(start))
 {
     if (epoch<Epoch("2027-01-01") || epoch>=Epoch("2027-12-31"))
         throw std::invalid_argument("Выберите дату с 1 января по 30 декабря 2027 года");
-    epoch+=69.184;
 }
 
-double World::Limit() const { return 883569600.0-epoch; }
+double World::Limit() const { return KernelEndTdb-epoch; }
 
 State World::SampleAt(int body,long tick) const
 {
@@ -57,7 +59,7 @@ State World::SampleAt(int body,long tick) const
     if (slot.tick!=tick)
     {
         double s[6],lt;
-        spkez_c(Bodies[body].id,std::min(epoch+tick*300,883569600.0),
+        spkez_c(Bodies[body].id,std::min(epoch+tick*300,KernelEndTdb),
                 "ECLIPJ2000","NONE",10,s,&lt);
         CheckSpice();
         slot={tick,{{s[0],s[1],s[2]},{s[3],s[4],s[5]}}};
@@ -90,8 +92,8 @@ State World::At(int i,double t) const
     auto n=std::size_t(k);
     while (obj.track.GetLength()<=n+1 && std::isinf(obj.collision)) Integrate(obj);
     if (n+1>=obj.track.GetLength()) return obj.track.Get(obj.track.GetLength()-1);
-    return Interpolate(obj.track.Get(n),obj.track.Get(n+1),k-n,
-                       std::min(Step,Limit()-obj.born-n*Step));
+    double dt=std::min(Step,Limit()-obj.born-n*Step);
+    return Interpolate(obj.track.Get(n),obj.track.Get(n+1),(t-obj.born-n*Step)/dt,dt);
 }
 
 Vec World::Gravity(Vec p,double t) const
@@ -131,7 +133,7 @@ void World::Integrate(const Object& o) const
 
 int World::Launch(const std::string& name,State initial,double radius,double t,bool asteroid)
 {
-    if (!(radius>0 && std::isfinite(radius+initial.p.Length()+initial.v.Length())) || name.empty())
+    if (!(t>=0 && t<=Limit() && radius>0 && std::isfinite(radius+initial.p.Length()+initial.v.Length())) || name.empty())
         throw std::invalid_argument("Некорректные параметры запуска");
     for (int j=0;j<Count();++j)
         if (Exists(j,t) && (At(j,t).p-initial.p).Length()<=radius+Radius(j))
@@ -177,6 +179,28 @@ double SegmentDistance(Vec a,Vec b,Vec centre)
     Vec d=b-a;
     double u=std::clamp((centre-a).Dot(d)/std::max(d.Dot(d),1e-30),0.,1.);
     return (a+d*u-centre).Length();
+}
+
+double World::OccultationProbe(Site from,Site to,double start,double end) const
+{
+    // For a moving obstacle, probe its estimated closest approach between samples.
+    // Linear relative motion guides sampling; curved trajectories still have finite resolution.
+    if (end-start<0.04 || !objects.GetLength() || !Exists(from.body,start) || !Exists(to.body,start)) return end;
+    auto offset=[&](int body,double t){
+        Vec a=Position(from,t),d=Position(to,t)-a,relative=At(body,t).p-a;
+        return relative-d*std::clamp(relative.Dot(d)/std::max(d.Dot(d),1e-30),0.,1.);
+    };
+    double probe=end;
+    for (int body=Natural;body<Count();++body)
+    {
+        if (body==from.body || body==to.body || !Exists(body,start) || !Exists(body,end)) continue;
+        Vec first=offset(body,start),delta=offset(body,end)-first;
+        double u=-first.Dot(delta)/std::max(delta.Dot(delta),1e-30);
+        double moment=start+u*(end-start);
+        if (moment>start+.02 && moment<probe-.02 && (first+delta*u).Length()<=Radius(body)*1.1)
+            probe=moment;
+    }
+    return probe;
 }
 
 bool World::Clear(Vec a,Vec b,double t,int from,int to) const

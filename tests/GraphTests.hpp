@@ -1,5 +1,6 @@
 #pragma once
 #include "../graph/DynamicGraph.hpp"
+#include "../graph/BinaryHeap.hpp"
 
 inline void Check(bool ok, const char* message)
 {
@@ -18,7 +19,7 @@ template<typename T>
 class FailingSequence : public ArraySequence<T>
 {
 public:
-    void Append(const T&) override { throw std::runtime_error("Append failed"); }
+    void Append(T) override { throw std::runtime_error("Append failed"); }
 };
 
 template<typename T>
@@ -40,8 +41,74 @@ struct TestKey
 
 using TestGraph = DynamicGraph<int, int, double>;
 
+struct ThrowingAssignment
+{
+    int value=0;
+    static inline int copies=-1;
+    ThrowingAssignment()=default;
+    explicit ThrowingAssignment(int value):value(value) {}
+    ThrowingAssignment(const ThrowingAssignment&)=default;
+    ThrowingAssignment(ThrowingAssignment&&) noexcept=default;
+    ThrowingAssignment& operator=(const ThrowingAssignment& other)
+    {
+        if (!copies) throw std::runtime_error("Copy assignment failed");
+        if (copies>0) --copies;
+        value=other.value;
+        return *this;
+    }
+    ThrowingAssignment& operator=(ThrowingAssignment&&) { throw std::logic_error("Unsafe move chosen"); }
+};
+
+struct MoveOnlySlot
+{
+    std::unique_ptr<int> value;
+    static inline int moves=-1;
+    MoveOnlySlot()=default;
+    explicit MoveOnlySlot(int n):value(std::make_unique<int>(n)) {}
+    MoveOnlySlot(MoveOnlySlot&&) noexcept=default;
+    MoveOnlySlot& operator=(MoveOnlySlot&& other)
+    {
+        if (!moves) throw std::runtime_error("Move failed");
+        if (moves>0) --moves;
+        value=std::move(other.value);
+        return *this;
+    }
+};
+
 inline void TestStorage()
 {
+    static_assert(!std::is_copy_constructible_v<DynamicArray<std::unique_ptr<int>>>);
+    DynamicArray<std::unique_ptr<int>> owners;
+    owners.PushBack(std::make_unique<int>(7));
+    owners.InsertAt(0,std::make_unique<int>(9));
+    auto buffer=owners.begin();
+    owners.PopBack();
+    Check(owners.begin()==buffer && *owners.Get(0)==9,"Move-only slots");
+    auto descending=[direction=-1](int a,int b){ return direction*a<direction*b; };
+    BinaryHeap<int,decltype(descending)> heap(descending);
+    for (int i:{2,7,4}) heap.Push(i);
+    Check(heap.Pop()==7 && heap.Pop()==4 && heap.Pop()==2,"Stateful heap comparator");
+    DynamicArray<ThrowingAssignment> values;
+    values.PushBack(ThrowingAssignment(11));
+    values.InsertAt(0,values.Get(0));
+    ThrowingAssignment::copies=1;
+    CheckThrows<std::runtime_error>([&]{ values.Reserve(8); });
+    Check(values.GetSize()==2 && values.Get(0).value==11 && values.Get(1).value==11,"Strong reserve");
+    ThrowingAssignment::copies=-1;
+    DynamicArray<MoveOnlySlot> slots;
+    slots.PushBack(MoveOnlySlot(1)); slots.PushBack(MoveOnlySlot(2));
+    MoveOnlySlot::moves=1;
+    CheckThrows<std::runtime_error>([&]{ slots.Reserve(8); });
+    Check(slots.GetSize()==2 && !slots.Get(0).value && *slots.Get(1).value==2,"Basic guarantee after throwing move");
+    slots.Clear();
+    MoveOnlySlot::moves=-1;
+    auto moved=std::move(values);
+    values.PushBack(ThrowingAssignment(3));
+    moved.RemoveAt(0);
+    Check(values.GetSize()==1 && moved.GetSize()==1 && moved.Get(0).value==11,"Move and reuse");
+    TreeDictionary<int,std::unique_ptr<int>,decltype(descending)> dict(descending);
+    dict.Add(1,std::make_unique<int>(3)); dict.Set(1,std::make_unique<int>(8));
+    Check(*dict.Get(1)==8 && dict.IsValid(),"Move-only AVL value");
     TestGraph g;
     g.AddVertex(1, 42);
     auto* stored = &g.GetVertexKey(0);
@@ -64,7 +131,9 @@ inline void TestStorage()
     g.AddArc(2, 1, 5);
     g.SetArcActive(1, 2, false);
     Check(!g.IsArcActive(1, 2) && g.IsArcActive(2, 1) && g.GetArcId(1, 2) == id, "Opposite");
+    auto oldView=g.GetOutgoing(0,0);
     g.RemoveArc(1, 2);
+    CheckThrows<std::logic_error>([&]{ oldView.Data(); });
     Check(g.AddArc(1, 2, 6) != id, "New ID");
     g.RemoveVertex(3);
     Check(g.FindVertexIndex(100) == 2 && g.GetArcCount() == 196, "Dense storage");
@@ -102,7 +171,7 @@ inline void TestStorage()
 inline void TestSearch()
 {
     TestGraph g;
-    auto cost = [](auto arc){ return arc.data; };
+    auto cost = [](auto arc){ return arc.Data(); };
     for (int i = 0; i < 6; ++i) { g.AddVertex(i, 0); }
     g.AddArc(0, 1, 0);
     g.AddArc(1, 2, 4);
@@ -113,7 +182,10 @@ inline void TestSearch()
     Check(Dijkstra(g, -1, 0, cost).status == SearchStatus::UnknownVertex, "Missing key");
     CheckThrows<std::invalid_argument>([&]{ Dijkstra(g, 0, 1, [](auto){ return -1; }); });
     CheckThrows<std::logic_error>([&]{ Dijkstra(g, 0, 1, [&](auto){ g.RemoveVertex(1); return 0; }); });
+    auto saved=Dijkstra(g,0,2,cost);
+    Check(saved.IsCurrent(g),"Fresh path");
     g.SetVertexActive(1, false);
+    Check(!saved.IsCurrent(g),"Stale path");
     g.SetArcActive(0, 2, false);
     Check(Dijkstra(g, 1, 2, cost).status == SearchStatus::InactiveStart, "Inactive");
     Check(!IsReachable(g, 0, 2), "Filter");

@@ -2,33 +2,85 @@
 
 namespace solar
 {
-Experiment::Experiment(Config config):scenario(std::move(config)) {}
+Experiment::Experiment(Config config,TrialScenario trial):scenario(std::move(config)),trial(trial)
+{
+    for (const auto& strategy:Strategies())
+    {
+        Policy p=scenario.policy;
+        p.strategy=strategy.id;
+        p.firstOnly=false;
+        if (!strategy.usesRisk) p.alpha=0;
+        variants.Append({p,strategy.name});
+        if (strategy.usesRisk)
+        {
+            auto noPenalty=p;
+            noPenalty.alpha=0;
+            variants.Append({noPenalty,std::string(strategy.name)+" · α = 0"});
+            p.firstOnly=true;
+            variants.Append({p,std::string(strategy.name)+" · первый переход"});
+        }
+    }
+}
 
 void Experiment::Begin()
 {
     auto config=scenario;
-    config.policy.strategy=variant<3 ? Strategy(variant) : Strategy::Risk;
-    config.policy.firstOnly=variant==5;
-    if (variant==4) config.policy.alpha=0;
-    run=std::make_unique<Simulator>(config);
-    limit=std::min(Day,run->net.world.Limit());
-    for (int i=0;i<3;++i)
+    config.policy=variants.Get(variant).policy;
+    bool baseline=trial==TrialScenario::EarthMars;
+    run=std::make_unique<Simulator>(config,baseline);
+    limit=std::min(baseline ? Day : 900.,run->net.Environment().Limit());
+    if (!baseline)
+    {
+        auto& net=run->net;
+        net.SetForecast(limit);
+        // Two disjoint two-hop paths. Relay 3 is closer to the direct line.
+        net.Add("Центр",{3,0,0,2000},false);
+        net.Add("Исполнитель",{3,4,0,2000},false);
+        net.Add("Ближний узел",{3,2,0,2000},false);
+        net.Add("Дальний узел",{3,2,14,2000},false);
+        for (const auto& station:net.Stations())
+        {
+            StationSettings settings=station;
+            settings.charge=settings.capacity*=config.battery;
+            net.ConfigureStation(station.id,std::move(settings));
+        }
+        for (Address relay:{3,4}) for (Address end:{1,2})
+        {
+            net.Connect(end,relay,true);
+            net.Connect(relay,end,true);
+        }
+        if (trial==TrialScenario::RelayLimits)
+        {
+            StationSettings relay=net.Get(3);
+            relay.memory=256; // Commands fit, image blocks do not.
+            relay.peak=55;   // Only the economical transmitter fits.
+            net.ConfigureStation(3,relay);
+        }
+        else
+        {
+            auto noise=net.Sources()[1];
+            noise.target=3; noise.band=-1; noise.duration=45; noise.strength=3; noise.perDay=2400*config.rate;
+            run->ConfigureSource(1,noise);
+        }
+    }
+    int tasks=trial==TrialScenario::Interference ? 12 : 3;
+    for (int i=0;i<tasks;++i)
     {
         Request r;
         r.client=1;
         r.worker=2;
         r.target=3;
         r.priority=i;
-        r.science=i==1 ? Kind::Camera : Kind::Telemetry;
+        r.science=i%3==1 ? Kind::Camera : Kind::Telemetry;
         r.expires=limit;
-        r.deadline=limit*(.50+.15*i);
+        r.deadline=limit*(.50+.15*(i%3));
         run->Submit(r);
     }
 }
 
 double Experiment::Progress() const
 {
-    return (variant+(run && limit>0 ? std::min(1.,run->now/limit) : 0.))/6.;
+    return (variant+(run && limit>0 ? std::min(1.,run->now/limit) : 0.))/variants.GetLength();
 }
 
 void Experiment::Collect()
@@ -37,13 +89,18 @@ void Experiment::Collect()
     auto& m=p.metrics;
     Measurement row;
     row.date=scenario.date;
+    row.strategy=run->policy.strategy;
+    row.firstOnly=run->policy.firstOnly;
+    row.scenario=int(trial);
+    row.emitted=m.emitted;
+    row.received=m.received;
     row.variant=variant;
-    row.alpha=variant>=3 ? run->policy.alpha : 0;
+    row.alpha=run->policy.alpha;
     row.environment=scenario.environment;
     row.errors=scenario.errors;
     row.rate=scenario.rate;
     row.battery=scenario.battery;
-    row.relay=scenario.relay;
+    row.relay=trial!=TrialScenario::EarthMars || scenario.relay;
     for (auto& r:p.results)
         row.Observe(r.request.created,r.delivered,r.request.deadline,
                     r.expired || run->now>=r.request.expires,r.bytes);

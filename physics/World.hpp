@@ -70,9 +70,9 @@ class World
     State SampleAt(int body, long tick) const;
     Vec Gravity(Vec p, double t) const;
     void Integrate(const Object& object) const;
-public:
-    double epoch;
     ArraySequence<Object> objects;
+public:
+    const double epoch;
     explicit World(const std::string& start="2027-03-01");
     double Limit() const;
     int Count() const { return Natural+int(objects.GetLength()); }
@@ -82,6 +82,7 @@ public:
     State At(int i, double t) const;
     bool Exists(int i, double t) const;
     Vec Position(Site site, double t) const;
+    double OccultationProbe(Site from,Site to,double start,double end) const;
     bool Clear(Vec a, Vec b, double t, int from=-1, int to=-1) const;
     double Sunlight(Vec p, double t, int self=-1) const;
 };

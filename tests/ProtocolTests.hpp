@@ -1,4 +1,5 @@
 #pragma once
+#include "NetworkFixture.hpp"
 #include "../network/Protocol.hpp"
 inline void TestProtocol()
 {
@@ -7,7 +8,7 @@ inline void TestProtocol()
     Check(Sha256("abc")=="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","SHA");
     auto n=std::make_unique<Network>();
     auto a=n->Add("A",{3}),b=n->Add("B",{4});
-    auto& x=n->Get(a); auto& y=n->Get(b);
+    auto& x=NetworkFixture::StationAt(*n,a); auto& y=NetworkFixture::StationAt(*n,b);
     Protocol p;
     std::string bytes(BlockSize+9,'\0'); bytes.back()='X';
     Request r; r.worker=b; r.client=a; r.expires=Day; r.science=Kind::Fetch;
@@ -23,4 +24,18 @@ inline void TestProtocol()
     p.Receive(x,y.queue.Get(0),15100);
     p.Receive(y,x.queue.Get(0),15200);
     Check(y.sent.Get(0).confirmed && p.metrics.retries==1,"Lost ACK");
+
+    auto encoded=command;
+    encoded.visited.Append(17);
+    encoded.bytes=std::string("a\0b",3);
+    auto wire=Encode(encoded);
+    auto decoded=Decode(wire);
+    Check(wire.size()==encoded.Size() && decoded && decoded->bytes==encoded.bytes &&
+          decoded->request.id==r.id && decoded->visited.Get(0)==17 && Encode(*decoded)==wire,"Wire round trip");
+    for (std::size_t n=0;n<wire.size();++n)
+        Check(!Decode(std::string_view(wire).substr(0,n)),"Truncated frame");
+    wire.back()^=1;
+    Check(!Decode(wire),"Damaged checksum trailer");
+    p.Maintain(*n,Day);
+    Check(!y.sent.GetLength() && !y.commands.GetLength() && !x.inbox.GetLength(),"Protocol TTL");
 }
