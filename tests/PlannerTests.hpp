@@ -27,22 +27,21 @@ inline void TestPlanner()
     auto alternate=Decide(n,j,a,0,{},custom);
     Check(alternate.selected>=0 && alternate.alternatives.Get(alternate.selected).hops.Get(1).tx.begin==50,
           "New evaluator with the same search");
-    NetworkFixture::StationAt(n,b).peak=50;
+    NetworkFixture::StationAt(n,b).settings.peak=50;
     choice=Decide(n,j,a,0,{});
     Check(choice.selected>=0 && choice.alternatives.Get(choice.selected).hops.Get(1).tx.begin==50,"Late alternative");
-    NetworkFixture::StationAt(n,b).memory=1;
+    NetworkFixture::StationAt(n,b).settings.memory=1;
     Check(Decide(n,j,a,0,{}).selected<0,"Memory limit");
-    NetworkFixture::StationAt(n,b).memory=5000;
+    NetworkFixture::StationAt(n,b).settings.memory=5000;
     j.visited.Append(b);
     Check(Decide(n,j,a,0,{}).selected<0,"No cycles");
 
     j.visited.Clear();
     j.destination=b;
-    auto settings=static_cast<StationSettings>(n.Get(a));
-    settings.charge=0;
+    auto settings=n.Get(a).settings;
     settings.area=0;
     settings.independent=20;
-    n.ConfigureStation(a,settings);
+    n.ConfigureStation(a,settings,0);
     n.Refresh(0);
     choice=Decide(n,j,a,0,{});
     Check(choice.selected>=0 && choice.alternatives.Get(choice.selected).hops.Get(0).tx.begin>0,
@@ -53,7 +52,7 @@ inline void TestPlanner()
     auto id=n.AddMode(third);
     for (auto address:{a,b})
     {
-        StationSettings cfg=n.Get(address);
+        StationSettings cfg=n.Get(address).settings;
         cfg.bands.Get(0)=cfg.bands.Get(1)=false;
         cfg.bands.Append(true);
         n.ConfigureStation(address,cfg);

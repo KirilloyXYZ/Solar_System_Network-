@@ -4,8 +4,8 @@
 
 namespace solar
 {
-enum class TrialScenario { EarthMars, RelayLimits, Interference };
-inline constexpr const char* TrialNames[]={"Земля — Марс","Ограниченный ретранслятор","Помехи и нагрузка"};
+enum class TrialScenario { EarthMars, RelayLimits, Interference, DownstreamRisk };
+inline constexpr const char* TrialNames[]={"Земля — Марс","Ограниченный ретранслятор","Помехи и нагрузка","Риск второго перехода"};
 class Experiment
 {
     struct Variant { Policy policy; std::string name; };

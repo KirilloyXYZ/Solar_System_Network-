@@ -8,9 +8,9 @@ namespace ui=ImGui;
 
 void GuiApp::Map()
 {
-    auto& n=sim->net;
+    auto& n=sim->Net();
     auto& w=n.Environment();
-    double t=sim->now;
+    double t=sim->Now();
     ui::SetNextItemWidth(136);
     int before=focus;
     PickBody("##focus",focus);
@@ -134,7 +134,7 @@ void GuiApp::Map()
         n.Topology().ForEachOutgoing(*n.Topology().FindVertexIndex(s.id),[&](auto arc){
             int to=n.Topology().GetVertexKey(arc.to);
             auto q=point(n.Get(to));
-            bool active=sim->active && sim->active->hop.arc==arc.id;
+            bool active=sim->Active() && sim->Active()->hop.arc==arc.id;
             if (!active && !n.Topology().Available(arc)) return;
             ++activeCount;
             float dx=q.x-p.x,dy=q.y-p.y,len=hypotf(dx,dy);
@@ -146,7 +146,7 @@ void GuiApp::Map()
             float u=.62f;
             if (active)
             {
-                auto& h=sim->active->hop;
+                auto& h=sim->Active()->hop;
                 u=std::clamp(float((t-h.tx.begin)/(h.rx.end-h.tx.begin)),0.f,1.f);
             }
             ImVec2 c{a.x+u*dx,a.y+u*dy};
@@ -157,12 +157,12 @@ void GuiApp::Map()
     {
         auto p=point(st);
         if (!inside(p)) continue;
-        auto color=Color(n.Online(st.id,t) && st.charge>0 ? Green : Red);
+        auto color=Color(n.Online(st.id,t) && st.state.charge>0 ? Green : Red);
         if (selected==st.id) draw->AddCircle(p,10,Color(Text),24,1.5f);
         draw->AddRectFilled({p.x-4,p.y-4},{p.x+4,p.y+4},color,2);
         if (near(p))
         {
-            ui::SetTooltip("%s  /  №%d\nЗаряд %.1f%%",st.name.c_str(),st.id,100*st.charge/st.capacity);
+            ui::SetTooltip("%s  /  №%d\nЗаряд %.1f%%",st.name.c_str(),st.id,100*st.state.charge/st.settings.capacity);
             if (ui::IsMouseClicked(0)) { selected=st.id; ValidateSelection(); }
         }
     }

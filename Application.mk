@@ -60,6 +60,6 @@ smoke: $(MODEL_OBJ) $(VENDOR_OBJ) $(filter-out build/ui/gui/main.o build/ui/gui/
 	./build/smoke
 
 verify: run_tests measurements regression check smoke gui experiments
-	./build/experiments
+	@for trial in 0 1 2 3; do ./build/experiments 17 42 2027-03-01 $$trial || exit 1; done
 
 -include $(MODEL_OBJ:.o=.d) $(UI_OBJ:.o=.d) $(VENDOR_OBJ:.o=.d)

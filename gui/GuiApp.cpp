@@ -52,7 +52,7 @@ void GuiApp::Reset()
 
 void GuiApp::ValidateSelection()
 {
-    auto& n=sim->net;
+    auto& n=sim->Net();
     if (!n.Topology().ContainsVertex(selected)) selected=n.Stations().Get(0).id;
     if (!n.Topology().ContainsVertex(peer) || (peer==selected && n.Stations().GetLength()>1))
     {
@@ -72,7 +72,6 @@ void GuiApp::Poll()
             error.clear();
             execute();
             ValidateSelection();
-            if (!sim->active) sim->net.Refresh(sim->now);
         }
         if (experiment && !experiment->Done())
         {
@@ -81,13 +80,13 @@ void GuiApp::Poll()
         }
         if (!running) return;
         budget+=std::min(.15f,ui::GetIO().DeltaTime)*speed;
-        for (int i=0;i<12 && budget>=0 && sim->now<sim->net.Environment().Limit();++i)
+        for (int i=0;i<12 && budget>=0 && sim->Now()<sim->Net().Environment().Limit();++i)
         {
-            double previous=sim->now;
+            double previous=sim->Now();
             sim->Step();
-            budget-=sim->now-previous;
+            budget-=sim->Now()-previous;
         }
-        if (sim->now>=sim->net.Environment().Limit()) running=false;
+        if (sim->Now()>=sim->Net().Environment().Limit()) running=false;
     }
     catch (const std::exception& e)
     {
@@ -99,7 +98,7 @@ void GuiApp::Poll()
 
 void GuiApp::PickStation(const char* label,int& address,bool all)
 {
-    auto& n=sim->net;
+    auto& n=sim->Net();
     if (!n.Topology().ContainsVertex(address)) address=all ? 0 : selected;
     auto name=address ? n.Get(address).name : std::string("Вся сеть");
     if (ui::BeginCombo(label,name.c_str()))
@@ -117,7 +116,7 @@ void GuiApp::PickStation(const char* label,int& address,bool all)
 
 void GuiApp::PickBody(const char* label,int& index)
 {
-    auto& world=sim->net.Environment();
+    auto& world=sim->Net().Environment();
     if (ui::BeginCombo(label,world.Name(index).c_str()))
     {
         for (int i=0;i<world.Count();++i)
@@ -135,7 +134,7 @@ void GuiApp::Toolbar()
     Heading("Solar System Network",21);
     ui::SameLine(248);
     bool busy=experiment && !experiment->Done();
-    ui::BeginDisabled(busy || sim->now>=sim->net.Environment().Limit());
+    ui::BeginDisabled(busy || sim->Now()>=sim->Net().Environment().Limit());
     if (Primary(running ? "Пауза" : "Пуск",{78,0})) running=!running;
     ui::SameLine();
     if (ui::Button("Шаг")) { running=false; budget=0; pending=[this]{sim->Step();}; }
@@ -144,7 +143,7 @@ void GuiApp::Toolbar()
     ui::SliderFloat("##speed",&speed,1,50000,"%.0f x",ImGuiSliderFlags_Logarithmic);
     ui::EndDisabled();
     ui::SameLine();
-    ui::TextColored(Tint(Blue),"%s TDB",Calendar(sim->net.Environment().epoch+sim->now).c_str());
+    ui::TextColored(Tint(Blue),"%s TDB",Calendar(sim->Net().Environment().epoch+sim->Now()).c_str());
     const char* pages[]={"Задания","Станции","Связь","Среда","Решения","Сравнение","Сценарий"};
     for (int i=0;i<7;++i)
     {
@@ -204,19 +203,19 @@ void GuiApp::Draw()
 void GuiApp::Timeline()
 {
     auto& s=*sim;
-    if (s.active)
+    if (s.Active())
     {
-        auto& a=*s.active;
-        ui::TextColored(Tint(Green),"%s   /   %s   /   %.2f с",s.net.Get(a.actor).name.c_str(),
-                        KindName(a.job.kind),a.finish-s.now);
-        ui::ProgressBar(float((s.now-a.start)/(a.finish-a.start)),{-1,6},"");
+        auto& a=*s.Active();
+        ui::TextColored(Tint(Green),"%s   /   %s   /   %.2f с",s.Net().Get(a.actor).name.c_str(),
+                        KindName(a.job.kind),a.finish-s.Now());
+        ui::ProgressBar(float((s.Now()-a.start)/(a.finish-a.start)),{-1,6},"");
         if (!a.job.Local()) ui::Text("Излучено %zu Б    Получено %zu Б    Кадр %zu Б",a.emitted,a.received,a.frame.size());
     }
     else Overline("ЖУРНАЛ СОБЫТИЙ");
     ui::Separator();
-    for (auto i=s.log.GetLength();i>0;--i)
+    for (auto i=s.LogEntries().GetLength();i>0;--i)
     {
-        auto& e=s.log.Get(i-1);
+        auto& e=s.LogEntries().Get(i-1);
         ui::TextColored(Tint(Muted),"%9.2f",e.time);
         ui::SameLine(102); ui::TextWrapped("%s",e.text.c_str());
     }

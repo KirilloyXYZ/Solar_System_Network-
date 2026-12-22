@@ -2,317 +2,363 @@
 
 namespace solar
 {
-double UnionDuration(ArraySequence<Interval> intervals)
+static bool Seen(const Job& job, const Plan& prefix, Address a)
 {
-    if (!intervals.GetLength()) return 0;
-    std::sort(intervals.begin(),intervals.end(),[](auto x,auto y){return x.begin<y.begin;});
-    double length=0,end=-INFINITY;
-    for (auto i:intervals)
-    {
-        length+=std::max(0.,i.end-std::max(i.begin,end));
-        end=std::max(end,i.end);
-    }
-    return length;
-}
-
-double Probability(const PlanningContext& n,const Plan& plan,double now,double bits,bool firstOnly)
-{
-    double logP=0;
-    for (auto& h:plan.hops)
-    {
-        logP+=(h.frameBytes ? 8.*h.frameBytes : bits)*std::log1p(-h.ber);
-        if (firstOnly) break;
-    }
-    for (auto& source:n.sources)
-    {
-        if (!n.automatic || !source.perDay || !source.strength) continue;
-        ArraySequence<Interval> danger;
-        for (auto& h:plan.hops)
-        {
-            auto sender=n.Get(h.from),receiver=n.Get(h.to);
-            for (Address site:{h.from,h.to})
-            {
-                Interval action=site==h.from ? h.tx : h.rx;
-                double t=action.begin;
-                auto add=[&](double lag,double duration){
-                    double begin=std::max(now,action.begin-duration-lag);
-                    if (begin<action.end-lag) danger.Append({begin,action.end-lag});
-                };
-                if (source.kind==Hazard::Power || source.kind==Hazard::Terminal)
-                {
-                    if (n.Affects(source,site,t)) add(0,source.duration);
-                    continue;
-                }
-                if (!n.Affects(source,h.from,t,h.mode) && !n.Affects(source,h.to,t,h.mode)) continue;
-                Vec a=n.world.Position(sender.site,t),b=n.world.Position(receiver.site,t);
-                auto breaks=[&](double loss){
-                    return !EvaluateRadio(n.GetMode(h.mode),sender.gain+receiver.gain,receiver.noiseK,
-                                          (a-b).Length(),loss*source.strength).usable;
-                };
-                if (source.kind==Hazard::Noise)
-                {
-                    if (breaks(60)) add(0,source.duration);
-                    continue;
-                }
-                double light=StormDelay(a,b,false),plasma=StormDelay(a,b,true);
-                if (breaks(35)) add(light,source.duration);
-                if (breaks(20)) add(plasma,source.duration);
-                double overlap=source.duration-std::abs(light-plasma);
-                if (overlap>0 && breaks(55)) add(std::max(light,plasma),overlap);
-            }
-            if (firstOnly) break;
-        }
-        logP-=source.perDay/Day*UnionDuration(std::move(danger));
-    }
-    return exp(logP);
-}
-
-static bool Seen(const Job& j,const Plan& prefix,Address a)
-{
-    for (auto id:j.visited) if (a==id) return true;
-    for (auto& h:prefix.hops) if (h.from==a || h.to==a) return true;
+    for (auto id : job.visited)
+        if (a == id) return true;
+    for (auto& hop : prefix.hops)
+        if (hop.from == a || hop.to == a) return true;
     return false;
 }
 
-struct Ban { Id arc=0; int mode=-1; double open=0; };
-using View=Graph::ArcView;
+using View = Graph::ArcView;
+constexpr int StartIntervals = 24;
+constexpr double StartTolerance = .02;
 
-template<typename Visit>
-static void Options(const SearchRequest& q,View arc,double ready,Ban ban,Visit visit,const Hop* previous=nullptr)
+// Refine the first feasible sample interval to StartTolerance seconds.
+template <class Probe> static std::optional<Hop> FirstStart(double first, double last, Probe probe)
 {
-    const auto& n=q.network;
-    if (!arc.Data().enabled) return;
-    auto a=n.graph.GetVertexKey(arc.from),b=n.graph.GetVertexKey(arc.to);
-    const std::size_t bytes=previous ? previous->frameBytes+sizeof(std::uint32_t) : q.job.Size();
-    auto sender=n.Get(a),receiver=n.Get(b);
-    for (const auto& w:arc.Data().contacts)
+    double lower = first;
+    for (int i = 0; i <= StartIntervals; ++i)
     {
-        if (arc.id==ban.arc && (ban.mode<0 || (ban.mode==w.mode && ban.open==w.time.begin))) continue;
-        const auto& mode=n.GetMode(w.mode);
-        double duration=8.*bytes/mode.rate;
-        double first=std::max(w.time.begin,ready),last=std::min(w.time.end,q.end)-duration;
-        if (first>last) continue;
-        if (q.checkPower && (mode.transmit+sender.base>sender.peak || mode.receive+receiver.base>receiver.peak ||
-                            receiver.freeBytes<bytes+(b!=q.job.destination ? sizeof(std::uint32_t) : 0))) continue;
-        auto probe=[&](double start)->std::optional<Hop>{
-            auto radio=n.Link(a,b,w.mode,start);
-            double rx=start+radio.delay,done=rx+duration;
-            if (!radio.usable || done+FrameProcessingTime>q.end || !n.CanReceive(a,b,w.mode,{rx,done})) return {};
-            double ber=n.Link(a,b,w.mode,(rx+done)*.5,Phase::Receive).ber;
-            Hop h{a,b,arc.id,w.mode,{start,start+duration},{rx,done},w.time,done+FrameProcessingTime,ber,bytes};
-            if (q.checkPower)
-            {
-                bool txOk,rxOk;
-                auto txCharge=previous ? n.Charge(a,previous->chargeAfterReception,previous->rx.end,start) :
-                                         n.Charge(a,sender.charge,q.now,start);
-                auto rxCharge=n.Charge(b,receiver.charge,q.now,rx);
-                n.Charge(a,txCharge,start,start+duration,mode.transmit,&txOk);
-                h.chargeAfterReception=n.Charge(b,rxCharge,rx,done,mode.receive,&rxOk);
-                if (txCharge<=0 || rxCharge<=0 || !txOk || !rxOk) return {};
-            }
-            return h;
-        };
-        // Probe a bounded grid and refine the first detected feasible start.
-        constexpr int intervals=24;
-        double lower=first;
-        for (int i=0;i<=intervals;++i)
+        double time = i == StartIntervals ? last : first + (last - first) * i / StartIntervals;
+        auto hop = probe(time);
+        if (hop)
         {
-            double t=i==intervals ? last : first+(last-first)*i/intervals;
-            auto h=probe(t);
-            if (h)
+            while (time - lower > StartTolerance)
             {
-                while (t-lower>.02)
+                double mid = (lower + time) * .5;
+                if (auto earlier = probe(mid))
                 {
-                    double mid=(lower+t)*.5;
-                    if (auto earlier=probe(mid)) { h=earlier; t=mid; }
-                    else lower=mid;
+                    hop = earlier;
+                    time = mid;
                 }
-                visit(*h);
-                break;
+                else
+                    lower = mid;
             }
-            if (t==last) break;
-            lower=t;
+            return hop;
         }
-    }
-}
-
-static std::string Resources(const PlanningContext& n,const Job& job,const Plan& p,double now)
-{
-    double remaining=0,previous=now;
-    bool first=true;
-    std::size_t bytes=job.Size();
-    for (auto& h:p.hops)
-    {
-        auto a=n.Get(h.from);
-        auto b=n.Get(h.to);
-        if (h.to!=job.destination) bytes+=sizeof(std::uint32_t);
-        if (b.freeBytes<bytes) return "Мало памяти у "+b.name;
-        auto& m=n.GetMode(h.mode);
-        double tx=n.Charge(h.from,first ? a.charge : remaining,previous,h.tx.begin);
-        double rx=n.Charge(h.to,b.charge,now,h.rx.begin);
-        bool txOk,rxOk;
-        n.Charge(h.from,tx,h.tx.begin,h.tx.end,m.transmit,&txOk);
-        remaining=n.Charge(h.to,rx,h.rx.begin,h.rx.end,m.receive,&rxOk);
-        if (tx<=0 || !txOk) return "Питание передатчика "+a.name;
-        if (rx<=0 || !rxOk) return "Питание приёмника "+b.name;
-        previous=h.rx.end;
-        first=false;
+        if (time == last) break;
+        lower = time;
     }
     return {};
 }
 
-static bool Allowed(const SearchRequest& q,View arc,const Plan& prefix)
+template <class Visit>
+static void Options(const SearchRequest& request, View arc, double ready, const Hop* previous, bool resources,
+                    Visit visit)
 {
-    auto b=q.network.graph.GetVertexKey(arc.to);
-    return b!=q.origin && !Seen(q.job,prefix,b) && (b==q.job.destination || q.network.Get(b).relay);
-}
-
-static void Snapshot(const SearchRequest& q,const CandidateSink& consider)
-{
-    const auto& n=q.network;
-    const auto& g=n.graph;
-    auto origin=q.origin, goal=q.job.destination;
-    double now=q.now, end=q.end;
-    auto fastest=[&](View arc){
-        Hop h;
-        h.ready=INFINITY;
-        if (Allowed(q,arc,{})) Options(q,arc,now,{},[&](Hop v){
-            if (v.tx.begin==now && v.ready<h.ready) h=v;
-        });
-        return h;
-    };
-    auto path=Dijkstra(g,origin,goal,[&](View arc)->std::optional<double>{
-        auto h=fastest(arc);
-        if (!std::isfinite(h.ready)) return {};
-        return h.ready-now;
-    });
-    if (path.status==SearchStatus::Found)
+    const auto& net = request.network;
+    if (!arc.Data().enabled) return;
+    Address from = net.graph.GetVertexKey(arc.from), to = net.graph.GetVertexKey(arc.to);
+    std::size_t bytes = previous ? previous->frameBytes + sizeof(std::uint32_t) : request.job.Size();
+    for (const auto& window : arc.Data().contacts)
     {
-        Plan p;
-        for (auto& step:path.steps) g.ForEachOutgoing(step->from,[&](View arc){
-            if (arc.id!=step->id) return;
-            auto h=fastest(arc);
-            double dt=p.hops.GetLength() ? p.hops.Get(p.hops.GetLength()-1).ready-now : 0.;
-            auto extra=sizeof(std::uint32_t)*p.hops.GetLength();
-            double duration=8.*extra/n.GetMode(h.mode).rate;
-            h.frameBytes+=extra;
-            h.tx.end+=duration; h.rx.end+=duration; h.ready+=duration;
-            h.tx.begin+=dt; h.tx.end+=dt; h.rx.begin+=dt; h.rx.end+=dt; h.ready+=dt;
-            p.hops.Append(h);
-        });
-        if (p.hops.Get(p.hops.GetLength()-1).ready<=end) consider(p);
+        double duration = 8. * bytes / net.GetMode(window.mode).rate;
+        double first = std::max(window.time.begin, ready);
+        double last = std::min(window.time.end, request.end) - duration;
+        if (first > last) continue;
+        bool permanent = false;
+        auto probe = [&](double start) -> std::optional<Hop>
+        {
+            if (permanent) return {};
+            auto radio = net.Link(from, to, window.mode, start);
+            Interval rx{start + radio.delay, start + radio.delay + duration};
+            double arrival = rx.end + FrameProcessingTime;
+            if (!radio.usable || arrival > request.end || !net.CanReceive(from, to, window.mode, rx)) return {};
+            auto signal = net.Link(from, to, window.mode, (rx.begin + rx.end) / 2, Phase::Receive);
+            if (!signal.usable) return {};
+            Hop hop{from, to,          arc.id,  window.mode, {start, start + duration},
+                    rx,   window.time, arrival, signal.ber,  bytes};
+            if (resources)
+            {
+                auto result = net.Assess(request.job, hop, request.now, previous);
+                if (result.failure != Constraint::None)
+                {
+                    request.diagnostics.failure = result.failure;
+                    permanent = result.failure != Constraint::Energy;
+                    return {};
+                }
+                hop.chargeAfterReception = result.chargeAfterReception;
+            }
+            return hop;
+        };
+        if (auto hop = FirstStart(first, last, probe)) visit(*hop);
     }
 }
 
-static void Temporal(const SearchRequest& q,const CandidateSink& consider)
+static bool Allowed(const SearchRequest& request, View arc, const Plan& prefix)
 {
-    const auto& n=q.network;
-    const auto& g=n.graph;
-    auto origin=q.origin, goal=q.job.destination;
-    double now=q.now;
-    int searches=0;
-    auto complete=[&](Plan prefix,Ban ban)->Plan
+    auto b = request.network.graph.GetVertexKey(arc.to);
+    return b != request.origin && !Seen(request.job, prefix, b) &&
+           (b == request.job.destination || request.network.Get(b).relay);
+}
+
+static void Snapshot(const SearchRequest& request, const CandidateSink& consider)
+{
+    const auto& context = request.network;
+    const auto& graph = context.graph;
+    auto origin = request.origin, goal = request.job.destination;
+    double now = request.now, end = request.end;
+    auto fastest = [&](View arc)
     {
-        auto& last=prefix.hops.Get(prefix.hops.GetLength()-1);
-        if (last.to==goal) return prefix;
-        if (++searches>q.budget) return {};
-        auto path=FindEarliestArrival<Hop>(g,last.to,goal,last.ready,
-            [&](View arc,double t,const Hop* previous)->std::optional<Transition<Hop>>{
-                if (!Allowed(q,arc,prefix)) return {};
-                std::optional<Transition<Hop>> earliest;
-                Options(q,arc,t,ban,[&](Hop h){
-                    if (!earliest || h.ready<earliest->ready) earliest=Transition<Hop>{h.tx.begin,h.ready,h};
-                },previous ? previous : &last);
-                return earliest;
-            });
-        if (path.status!=SearchStatus::Found) return {};
-        for (auto& step:path.steps) prefix.hops.Append(step->transition.data);
-        return prefix;
+        Hop hop;
+        hop.ready = INFINITY;
+        if (Allowed(request, arc, {}))
+            Options(request, arc, now, nullptr, false,
+                    [&](Hop v)
+                    {
+                        if (v.tx.begin == now && v.ready < hop.ready) hop = v;
+                    });
+        return hop;
+    };
+    auto path = Dijkstra(graph, origin, goal,
+                         [&](View arc) -> std::optional<double>
+                         {
+                             auto hop = fastest(arc);
+                             if (!std::isfinite(hop.ready)) return {};
+                             return hop.ready - now;
+                         });
+    if (path.status == SearchStatus::Found)
+    {
+        Plan plan;
+        for (auto& step : path.steps)
+            graph.ForEachOutgoing(step->from,
+                                  [&](View arc)
+                                  {
+                                      if (arc.id != step->id) return;
+                                      auto hop = fastest(arc);
+                                      double dt = plan.hops.GetLength()
+                                                      ? plan.hops.Get(plan.hops.GetLength() - 1).ready - now
+                                                      : 0.;
+                                      auto extra = sizeof(std::uint32_t) * plan.hops.GetLength();
+                                      double duration = 8. * extra / context.GetMode(hop.mode).rate;
+                                      hop.frameBytes += extra;
+                                      hop.tx.end += duration;
+                                      hop.rx.end += duration;
+                                      hop.ready += duration;
+                                      hop.tx.begin += dt;
+                                      hop.tx.end += dt;
+                                      hop.rx.begin += dt;
+                                      hop.rx.end += dt;
+                                      hop.ready += dt;
+                                      plan.hops.Append(hop);
+                                  });
+        if (plan.hops.Get(plan.hops.GetLength() - 1).ready <= end) consider(std::move(plan));
+    }
+}
+
+// Each path retains its own frame size, visited vertices and relay charge.
+// No assumption that earlier arrival dominates a later, cheaper reception.
+struct Earlier
+{
+    bool operator()(const Plan& a, const Plan& b) const
+    {
+        const Hop& x = a.hops.Get(a.hops.GetLength() - 1);
+        const Hop& y = b.hops.Get(b.hops.GetLength() - 1);
+        if (x.ready != y.ready) return x.ready < y.ready;
+        if (x.to != y.to) return x.to < y.to;
+        return x.mode < y.mode;
+    }
+};
+
+// Without resource constraints we can use the library search for the suffix.
+// Keep every final window of the resulting route for alternative evaluators.
+static void CompleteContacts(const SearchRequest& request, Plan prefix, const CandidateSink& consider)
+{
+    const auto& graph = request.network.graph;
+    const auto first = prefix.hops.Get(0);
+    auto rule = [&](View arc, double ready, const Hop* previous)
+    {
+        std::optional<Transition<Hop>> best;
+        if (Allowed(request, arc, prefix))
+            Options(request, arc, ready, previous ? previous : &first, false,
+                    [&](Hop hop)
+                    {
+                        if (!best || hop.ready < best->ready)
+                            best = Transition<Hop>{hop.tx.begin, hop.ready, hop};
+                    });
+        return best;
+    };
+    auto path = FindEarliestArrival<Hop>(graph, first.to, request.job.destination, first.ready, rule);
+    if (path.status != SearchStatus::Found) return;
+    for (std::size_t i = 0; i + 1 < path.steps.GetLength(); ++i)
+        prefix.hops.Append(path.steps.Get(i)->transition.data);
+    const auto& last = path.steps.Get(path.steps.GetLength() - 1);
+    const auto& previous = prefix.hops.Get(prefix.hops.GetLength() - 1);
+    graph.ForEachOutgoing(
+        last->from,
+        [&](View arc)
+        {
+            if (arc.id != last->id) return;
+            Options(request, arc, previous.ready, &previous, false,
+                    [&](Hop hop)
+                    {
+                        Plan candidate = prefix;
+                        candidate.hops.Append(hop);
+                        consider(std::move(candidate));
+                    });
+        },
+        ArcFilter::All);
+}
+
+static void Temporal(const SearchRequest& request, const CandidateSink& consider, bool resources)
+{
+    auto& graph = request.network.graph;
+    BinaryHeap<Plan, Earlier> directions, alternatives;
+    auto expand = [&](const Plan& prefix)
+    {
+        const Hop* previous = prefix.hops.GetLength() ? &prefix.hops.Get(prefix.hops.GetLength() - 1) : nullptr;
+        Address current = previous ? previous->to : request.origin;
+        double ready = previous ? previous->ready : request.now;
+        graph.ForEachOutgoing(
+            *graph.FindVertexIndex(current),
+            [&](View arc)
+            {
+                if (!Allowed(request, arc, prefix)) return;
+                std::optional<Plan> first;
+                Options(request, arc, ready, previous, resources,
+                        [&](Hop hop)
+                        {
+                            Plan candidate = prefix;
+                            candidate.hops.Append(hop);
+                            if (hop.to == request.job.destination)
+                            {
+                                consider(std::move(candidate));
+                                return;
+                            }
+                            // Give each first neighbour a turn before another mode consumes the budget.
+                            if (!previous)
+                            {
+                                if (!first)
+                                {
+                                    first = std::move(candidate);
+                                    return;
+                                }
+                                if (Earlier{}(candidate, *first)) std::swap(candidate, *first);
+                            }
+                            alternatives.Push(std::move(candidate));
+                        });
+                if (first) directions.Push(std::move(*first));
+            },
+            ArcFilter::All);
     };
 
-    g.ForEachOutgoing(*g.FindVertexIndex(origin),[&](View arc){
-        if (!Allowed(q,arc,{})) return;
-        Options(q,arc,now,{},[&](Hop first){
-            Plan prefix;
-            prefix.hops.Append(first);
-            auto plan=complete(prefix,{});
-            if (!plan.hops.GetLength()) return;
-            consider(plan);
-            for (std::size_t i=1;i<plan.hops.GetLength() && searches<q.budget;++i)
-            {
-                auto& h=plan.hops.Get(i);
-                for (int mode:{h.mode,-1})
-                {
-                    auto alt=complete(prefix,{h.arc,mode,h.window.begin});
-                    if (alt.hops.GetLength()) consider(alt);
-                }
-                prefix.hops.Append(h);
-            }
-        });
-    },ArcFilter::All);
+    expand({});
+    int remaining = request.budget;
+    while (!directions.IsEmpty() || !alternatives.IsEmpty())
+    {
+        if (remaining <= 0)
+        {
+            request.diagnostics.truncated = true;
+            break;
+        }
+        --remaining;
+        auto prefix = directions.IsEmpty() ? alternatives.Pop() : directions.Pop();
+        if (resources)
+            expand(prefix);
+        else
+            CompleteContacts(request, std::move(prefix), consider);
+    }
 }
 
-static std::string Deadline(const PlanningContext&,const Job& job,const Plan& plan,double)
+static void ResourceSearch(const SearchRequest& request, const CandidateSink& consider)
 {
-    return plan.hops.Get(plan.hops.GetLength()-1).ready>job.request.deadline ? "Позже срока" : "";
+    Temporal(request, consider, true);
 }
-static double Time(const Plan& plan,double) { return plan.seconds; }
-static double Risk(const Plan& plan,double alpha) { return plan.seconds+alpha*(1-plan.probability); }
+
+static void ContactSearch(const SearchRequest& request, const CandidateSink& consider)
+{
+    Temporal(request, consider, false);
+}
+
+static std::string Deadline(const PlanningContext&, const Job& job, const Plan& plan, double)
+{
+    return plan.hops.Get(plan.hops.GetLength() - 1).ready > job.request.deadline ? "Позже срока" : "";
+}
+static double Time(const Plan& plan, double)
+{
+    return plan.seconds;
+}
+static double Risk(const Plan& plan, double alpha)
+{
+    return plan.seconds + alpha * (1 - plan.probability);
+}
 const ArraySequence<RoutingStrategy>& Strategies()
 {
-    static const RoutingStrategy presets[]={
-        {"snapshot","Текущие каналы",Snapshot,{Deadline},Time,false,false},
-        {"contacts","Окна контактов",Temporal,{Deadline},Time,false,false},
-        {"resources","Окна и ресурсы",Temporal,{Deadline,Resources},Time,true,false},
-        {"risk","Риск всего пути",Temporal,{Deadline,Resources},Risk,true,true}
-    };
-    static const ArraySequence<RoutingStrategy> registry(presets,std::size(presets));
+    static const RoutingStrategy presets[] = {
+        {"snapshot", "Текущие каналы", Snapshot, {Deadline}, Time, false},
+        {"contacts", "Окна контактов", ContactSearch, {Deadline}, Time, false},
+        {"resources", "Окна и ресурсы", ResourceSearch, {Deadline}, Time, false},
+        {"risk", "Риск всего пути", ResourceSearch, {Deadline}, Risk, true}};
+    static const ArraySequence<RoutingStrategy> registry(presets, std::size(presets));
     return registry;
 }
 const RoutingStrategy& StrategyById(const std::string& id)
 {
-    for (auto& strategy:Strategies()) if (strategy.id==id) return strategy;
+    for (auto& strategy : Strategies())
+        if (strategy.id == id) return strategy;
     throw std::invalid_argument("Неизвестная стратегия");
 }
-Choice Decide(const PlanningContext& n,const Job& job,Address origin,double now,const Policy& policy)
+Choice Decide(const PlanningContext& context, const Job& job, Address origin, double now, const Policy& policy)
 {
-    return Decide(n,job,origin,now,policy,StrategyById(policy.strategy));
+    return Decide(context, job, origin, now, policy, StrategyById(policy.strategy));
 }
 
-Choice Decide(const PlanningContext& n,const Job& job,Address origin,double now,const Policy& policy,
+Choice Decide(const PlanningContext& context, const Job& job, Address origin, double now, const Policy& policy,
               const RoutingStrategy& strategy)
 {
-    const auto& g=n.graph;
-    Graph::ReadGuard guard(g);
-    auto goal=job.destination;
+    const auto& graph = context.graph;
+    Graph::ReadGuard guard(graph);
+    auto goal = job.destination;
     Choice result;
-    result.reason="Нет пути в прогнозе";
-    if (!g.ContainsVertex(goal) || !g.ContainsVertex(origin) || goal==origin) return result;
-    double end=std::min({now+n.horizon,n.world.Limit(),job.request.expires});
-    double bits=8.*job.Size();
-    double best=INFINITY;
-    auto consider=[&](Plan& plan)
+    result.reason = "Нет пути в прогнозе";
+    if (!graph.ContainsVertex(goal) || !graph.ContainsVertex(origin) || goal == origin) return result;
+    double end = std::min({now + context.horizon, context.world.Limit(), job.request.expires});
+    double bits = 8. * job.Size();
+    double best = INFINITY;
+    auto consider = [&](Plan plan)
     {
-        auto& steps=plan.hops;
-        plan.seconds=steps.Get(steps.GetLength()-1).ready-now;
-        for (auto validate:strategy.validators)
+        auto& steps = plan.hops;
+        plan.seconds = steps.Get(steps.GetLength() - 1).ready - now;
+        for (auto validate : strategy.validators)
         {
-            plan.rejection=validate(n,job,plan,now);
+            plan.rejection = validate(context, job, plan, now);
             if (!plan.rejection.empty()) break;
         }
-        plan.probability=Probability(n,plan,now,bits,policy.firstOnly);
-        plan.score=strategy.evaluate(plan,policy.alpha);
-        if (plan.rejection.empty() && plan.score<best)
+        plan.probability = Probability(context, plan, now, bits, policy.firstOnly);
+        plan.score = strategy.evaluate(plan, policy.alpha);
+        if (plan.rejection.empty() && plan.score < best)
         {
-            best=plan.score;
-            result.selected=int(result.alternatives.GetLength());
-            result.reason=steps.Get(0).tx.begin>now ? "Ожидание окна" :
-                strategy.usesRisk ? "Минимальная оценка J" : "Раннее прибытие";
+            best = plan.score;
+            result.status = PlanningStatus::Found;
+            result.selected = int(result.alternatives.GetLength());
+            result.reason = steps.Get(0).tx.begin > now ? "Ожидание окна"
+                            : strategy.usesRisk         ? "Минимальная оценка J"
+                                                        : "Раннее прибытие";
         }
-        else if (result.selected<0 && !plan.rejection.empty()) result.reason=plan.rejection;
-        result.alternatives.Append(plan);
+        else if (result.selected < 0 && !plan.rejection.empty())
+            result.reason = plan.rejection;
+        result.alternatives.Append(std::move(plan));
     };
-    strategy.search({n,job,origin,now,end,policy.maxSearches,strategy.checkPower},consider);
+    SearchDiagnostics diagnostics;
+    strategy.search({context, job, origin, now, end, policy.maxSearches, diagnostics}, consider);
+    result.truncated = diagnostics.truncated;
+    if (result.selected < 0)
+    {
+        if (result.truncated)
+        {
+            result.status = PlanningStatus::SearchLimitReached;
+            result.reason = "Исчерпан бюджет поиска";
+        }
+        else if (result.alternatives.GetLength())
+            result.status = PlanningStatus::DeadlineExceeded;
+        else if (diagnostics.failure != Constraint::None)
+        {
+            result.status = PlanningStatus::ResourceLimit;
+            result.reason = TransferRules::Reason(diagnostics.failure);
+        }
+    }
     return result;
 }
-}
+} // namespace solar

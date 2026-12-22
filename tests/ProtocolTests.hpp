@@ -18,9 +18,12 @@ inline void TestProtocol()
     p.Receive(y,command,2); p.Receive(y,command,3);
     Check(y.queue.GetLength()==1,"Duplicate command");
     y.queue.Clear(); p.Execute(*n,y,r,4);
+    p.OnStarted(y,y.queue.Get(0),4);
+    p.Maintain(*n,4);
     for(int i:{0,2,2,1}) p.Receive(x,y.queue.Get(i),6);
     Check(x.Find(r.file) && x.Find(r.file)->bytes==bytes && x.files.GetLength()==1,"Reassembly");
     x.queue.Clear(); y.queue.Clear(); p.Maintain(*n,15000);
+    p.OnStarted(y,y.queue.Get(0),15000);
     p.Receive(x,y.queue.Get(0),15100);
     p.Receive(y,x.queue.Get(0),15200);
     Check(y.sent.Get(0).confirmed && p.metrics.retries==1,"Lost ACK");

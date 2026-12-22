@@ -1,146 +1,160 @@
 #include "Executor.hpp"
 #include "../network/Science.hpp"
 
-namespace solar {
-bool Executor::Prepare(Network& net,const Station& s,const Job& j,double now,Attempt& op,std::string& reason)
+namespace solar
+{
+bool Executor::Prepare(const Network& net, const Station& station, const Job& job, double now, Attempt& attempt,
+                       std::string& reason)
 {
     if (active) throw std::logic_error("Исполнитель занят");
-    if (!j.Local() && !net.CanStart(op.hop,j.Size(),now,reason)) return false;
-    op.reservedFor=j.Local() ? s.id : op.hop.to;
-    op.reserved=j.Local() ? Requirements(j.kind).storage :
-        j.Size()+(op.hop.to!=j.destination ? sizeof(std::uint32_t) : 0);
-    if (net.Get(op.reservedFor).Free()<op.reserved) { reason="Недостаточно памяти"; return false; }
-    if (j.Local())
+    if (!job.Local() && !net.CanStart(attempt.hop, job, now, reason)) return false;
+    attempt.reservedFor = job.Local() ? station.id : attempt.hop.to;
+    attempt.reserved = job.Local() ? Requirements(job.kind).storage
+                                   : TransferRules::Reservation(net.Get(attempt.reservedFor), job, job.Size());
+    if (net.Get(attempt.reservedFor).Free() < attempt.reserved)
     {
-        auto instrument=Requirements(j.kind);
-        op.finish=now+instrument.seconds;
-        bool ok=false;
-        if (op.finish>net.world.Limit()) reason="Конец сценария";
+        reason = "Недостаточно памяти";
+        return false;
+    }
+    if (job.Local())
+    {
+        auto instrument = Requirements(job.kind);
+        attempt.finish = now + instrument.seconds;
+        bool ok = false;
+        if (attempt.finish > net.Environment().Limit())
+            reason = "Конец сценария";
         else
         {
-            net.Charge(s.id,s.charge,now,op.finish,instrument.watts,&ok);
-            if (!ok || s.charge<=0 || (!s.science && j.kind!=Kind::Fetch)) reason="Прибор недоступен";
-            else if (j.kind==Kind::Fetch && !s.Find(j.request.file)) reason="Нет версии файла";
+            net.Charge(station.id, station.state.charge, now, attempt.finish, instrument.watts, &ok);
+            if (!ok || station.state.charge <= 0 || (!station.settings.science && job.kind != Kind::Fetch))
+                reason = "Прибор недоступен";
+            else if (job.kind == Kind::Fetch && !station.Find(job.request.file))
+                reason = "Нет версии файла";
         }
         return reason.empty();
     }
-    op.finish=op.hop.ready;
-    op.frame=Encode(j);
+    attempt.finish = attempt.hop.ready;
+    attempt.frame = Encode(job);
     return true;
 }
 
-void Executor::Start(Network& net,Attempt op)
+void Executor::Start(Station& sender, Station& receiver, Attempt attempt)
 {
-    // The scheduler just removed this job. Keep its bytes until a failed send can be retried.
-    auto& receiver=net.MutableStation(op.reservedFor);
-    auto& sender=net.MutableStation(op.actor);
-    receiver.reserved+=op.reserved;
-    if (!op.job.Local()) sender.reserved+=op.job.Size();
-    active.emplace(std::move(op));
-    net.busy=true;
+    receiver.Reserve(attempt.reserved);
+    if (!attempt.job.Local()) sender.Reserve(attempt.job.Size());
+    active.emplace(std::move(attempt));
 }
 
-Attempt Executor::Finish(Network& net)
+Attempt Executor::Finish(Station& sender, Station& receiver)
 {
-    Attempt op=std::move(active.value());
+    Attempt attempt = std::move(active.value());
     active.reset();
-    net.busy=false;
-    net.MutableStation(op.reservedFor).reserved-=op.reserved;
-    if (!op.job.Local())
+    receiver.Release();
+    if (!attempt.job.Local())
     {
-        net.MutableStation(op.actor).reserved-=op.job.Size();
-        if (op.received!=op.frame.size())
+        sender.Release();
+        if (attempt.received != attempt.frame.size())
         {
-            op.broken=true;
-            if (op.reason.empty()) op.reason="Неполный кадр";
+            attempt.broken = true;
+            if (attempt.reason.empty()) attempt.reason = "Неполный кадр";
         }
     }
-    return op;
+    return attempt;
 }
 
-static double Overlap(Interval a,double start,double end)
+static double Overlap(Interval a, double start, double end)
 {
-    return std::max(0.,std::min(a.end,end)-std::max(a.begin,start));
+    return std::max(0., std::min(a.end, end) - std::max(a.begin, start));
 }
 
-void Executor::Advance(Network& net,Metrics& stats,double now,double t)
+void Executor::AdvancePower(const Network& net, Station& station, Metrics& stats, double now, double endTime)
 {
-
-    for (auto& s:net.stations)
+    Interval work{};
+    double power = 0;
+    if (active)
     {
-        Interval work{};
-        double power=0;
-        if (active)
+        auto& attempt = *active;
+        auto& hop = attempt.hop;
+        if (attempt.job.Local() && !attempt.broken && attempt.actor == station.id)
         {
-            auto& op=*active;
-            auto& h=op.hop;
-            if (op.job.Local() && !op.broken && op.actor==s.id) { work={op.start,op.finish}; power=Requirements(op.job.kind).watts; }
-            if (s.id==h.from && !op.txStopped) { work=h.tx; power=net.GetMode(h.mode).transmit; }
-            if (s.id==h.to && !op.rxStopped) { work=h.rx; power=net.GetMode(h.mode).receive; }
+            work = {attempt.start, attempt.finish};
+            power = Requirements(attempt.job.kind).watts;
         }
-        double start=std::clamp(work.begin,now,t),end=std::clamp(work.end,now,t);
-        s.charge=net.Charge(s.id,s.charge,now,start);
-        if (start<end)
+        if (station.id == hop.from && !attempt.txStopped)
         {
-            bool online=net.Online(s.id,(start+end)/2),ok;
-            double draw=online ? power : 0;
-            s.charge=net.Charge(s.id,s.charge,start,end,draw,&ok);
-            stats.joules+=draw*(end-start);
-            if (!ok || !online)
-            {
-                active->broken=true;
-                if (s.id==active->hop.from) active->txStopped=true;
-                if (s.id==active->hop.to) active->rxStopped=true;
-                active->reason="Срыв операции";
-            }
+            work = hop.tx;
+            power = net.GetMode(hop.mode).transmit;
         }
-        s.charge=net.Charge(s.id,s.charge,end,t);
+        if (station.id == hop.to && !attempt.rxStopped)
+        {
+            work = hop.rx;
+            power = net.GetMode(hop.mode).receive;
+        }
     }
-    if (active && !active->job.Local())
+    double start = std::clamp(work.begin, now, endTime), end = std::clamp(work.end, now, endTime);
+    station.state.charge = net.Charge(station.id, station.state.charge, now, start);
+    if (start < end)
     {
-        auto& op=*active;
-        auto& h=op.hop;
-        auto advance=[&](Interval span,bool tx){
-            double dt=Overlap(span,now,t);
-            if (dt<=0) return;
-            auto& done=tx ? op.emitted : op.received;
-            double mid=std::max(now,span.begin)+dt*.5;
-            auto link=net.Link(h.from,h.to,h.mode,mid,tx ? Phase::Transmit : Phase::Receive);
-            bool& stopped=tx ? op.txStopped : op.rxStopped;
-            if (!link.usable || stopped)
-            {
-                if (tx) op.reason="Обрыв излучения";
-                else if (op.reason.empty()) op.reason="Обрыв приёма";
-                stopped=true;
-                op.broken=true;
-                return;
-            }
-            std::size_t limit=t>=span.end ? op.frame.size() :
-                std::size_t(op.frame.size()*(t-span.begin)/(span.end-span.begin));
-            if (!tx) limit=std::min(limit,op.emitted);
-            if (limit<=done) return;
-            if (!tx && link.ber>0)
-            {
-                // Compare the sampled gap with the remaining bits before narrowing.
-                // Very small BERs can produce a gap larger than any integer type.
-                std::exponential_distribution<double> gap(-std::log1p(-link.ber));
-                auto bits=(limit-done)*8;
-                for (std::size_t bit=0;bit<bits;)
-                {
-                    double skip=gap(errors);
-                    if (skip>=double(bits-bit)) break;
-                    bit+=std::size_t(skip);
-                    op.frame[done+bit/8]^=char(1u<<(bit%8));
-                    ++bit;
-                }
-            }
-            (tx ? stats.emitted : stats.received)+=limit-done;
-            done=limit;
-        };
-        advance(h.tx,true);
-        advance(h.rx,false);
+        bool online = net.Online(station.id, (start + end) / 2), ok;
+        double draw = online ? power : 0;
+        station.state.charge = net.Charge(station.id, station.state.charge, start, end, draw, &ok);
+        stats.joules += draw * (end - start);
+        if (!ok || !online)
+        {
+            active->broken = true;
+            if (station.id == active->hop.from) active->txStopped = true;
+            if (station.id == active->hop.to) active->rxStopped = true;
+            active->reason = "Срыв операции";
+        }
     }
-
+    station.state.charge = net.Charge(station.id, station.state.charge, end, endTime);
 }
 
+void Executor::AdvanceSignal(const Network& net, Metrics& stats, double now, double endTime, Phase phase)
+{
+    if (!active || active->job.Local()) return;
+    auto& attempt = *active;
+    auto& hop = attempt.hop;
+    const bool tx = phase == Phase::Transmit;
+    Interval span = tx ? hop.tx : hop.rx;
+    double dt = Overlap(span, now, endTime);
+    if (dt <= 0) return;
+    auto& done = tx ? attempt.emitted : attempt.received;
+    double mid = std::max(now, span.begin) + dt * .5;
+    auto link = net.Link(hop.from, hop.to, hop.mode, mid, phase);
+    bool& stopped = tx ? attempt.txStopped : attempt.rxStopped;
+    if (!link.usable || stopped)
+    {
+        if (tx)
+            attempt.reason = "Обрыв излучения";
+        else if (attempt.reason.empty())
+            attempt.reason = "Обрыв приёма";
+        stopped = true;
+        attempt.broken = true;
+        return;
+    }
+    std::size_t limit =
+        endTime >= span.end
+            ? attempt.frame.size()
+            : std::size_t(attempt.frame.size() * (endTime - span.begin) / (span.end - span.begin));
+    if (!tx) limit = std::min(limit, attempt.emitted);
+    if (limit <= done) return;
+    if (!tx && link.ber > 0)
+    {
+        // Compare the sampled gap with the remaining bits before narrowing.
+        // Very small BERs can produce a gap larger than any integer type.
+        std::exponential_distribution<double> gap(-std::log1p(-link.ber));
+        auto bits = (limit - done) * 8;
+        for (std::size_t bit = 0; bit < bits;)
+        {
+            double skip = gap(errors);
+            if (skip >= double(bits - bit)) break;
+            bit += std::size_t(skip);
+            attempt.frame[done + bit / 8] ^= char(1u << (bit % 8));
+            ++bit;
+        }
+    }
+    (tx ? stats.emitted : stats.received) += limit - done;
+    done = limit;
 }
+} // namespace solar

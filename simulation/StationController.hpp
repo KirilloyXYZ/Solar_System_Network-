@@ -1,42 +1,66 @@
 #pragma once
 #include "../routing/Planner.hpp"
 
-namespace solar {
+namespace solar
+{
 struct StationAction
 {
     std::size_t index;
     Hop hop;
     Choice choice;
+    double wake = 0;
 };
 
 // One controller algorithm serves stations with independent queues and observations.
 class StationController
 {
-public:
-    static std::optional<StationAction> Select(const Station& s,const PlanningContext& context,
-                                              double now,const Policy& policy)
+  public:
+    static constexpr double AgingInterval = 600, RetryInterval = 300, OfflineInterval = 120, FailureDelay = 60;
+    static double RetryAt(const PlanningContext& context, double now)
     {
-        const auto& q=s.queue;
-        std::size_t index=q.GetLength();
-        auto priority=[&](const Job& j){return j.request.priority+floor((now-j.since)/600);};
-        for (std::size_t i=0;i<q.GetLength();++i)
+        return std::min(now + RetryInterval, context.NextChange(now));
+    }
+    static void WaitOffline(Station& station, const PlanningContext& context, double now)
+    {
+        station.decision = "Станция недоступна";
+        auto wake = std::min(now + OfflineInterval, context.NextChange(now));
+        for (auto& job : station.queue)
+            if (job.wake <= now) job.wake = wake;
+    }
+    static std::optional<StationAction> Select(const Station& station, const PlanningContext& context,
+                                               double now, const Policy& policy)
+    {
+        const auto& queue = station.queue;
+        std::size_t index = queue.GetLength();
+        auto priority = [&](const Job& candidate)
+        { return candidate.request.priority + floor((now - candidate.since) / AgingInterval); };
+        for (std::size_t i = 0; i < queue.GetLength(); ++i)
         {
-            auto& j=q.Get(i);
-            if (j.wake>now) continue;
-            if (index==q.GetLength() || priority(j)>priority(q.Get(index)) ||
-                (priority(j)==priority(q.Get(index)) && j.request.deadline<q.Get(index).request.deadline))
-                index=i;
+            auto& candidate = queue.Get(i);
+            if (candidate.wake > now) continue;
+            if (index == queue.GetLength() || priority(candidate) > priority(queue.Get(index)) ||
+                (priority(candidate) == priority(queue.Get(index)) &&
+                 candidate.request.deadline < queue.Get(index).request.deadline))
+                index = i;
         }
-        if (index==q.GetLength()) return {};
-        StationAction action{index,{},{}};
-        const auto& job=q.Get(index);
+        if (index == queue.GetLength()) return {};
+        StationAction action{index, {}, {}};
+        const auto& job = queue.Get(index);
         if (!job.Local())
         {
-            action.choice=Decide(context,job,s.id,now,policy);
-            if (action.choice.selected>=0)
-                action.hop=action.choice.alternatives.Get(action.choice.selected).hops.Get(0);
+            action.choice = Decide(context, job, station.id, now, policy);
+            if (action.choice.selected >= 0)
+            {
+                action.hop = action.choice.alternatives.Get(action.choice.selected).hops.Get(0);
+                action.wake = action.hop.tx.begin;
+            }
+            else
+            {
+                action.wake = action.choice.status == PlanningStatus::DeadlineExceeded ? job.request.expires
+                                                                                       : RetryAt(context, now);
+            }
         }
         return action;
     }
 };
-}
+} // namespace solar

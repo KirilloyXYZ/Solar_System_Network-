@@ -1,28 +1,33 @@
 #pragma once
 #include "../network/Protocol.hpp"
+#include <random>
 
-namespace solar {
+namespace solar
+{
 struct Attempt
 {
     Job job;
-    Address actor=0,reservedFor=0;
-    std::size_t reserved=0;
+    Address actor = 0, reservedFor = 0;
+    std::size_t reserved = 0;
     Hop hop;
-    double start=0,finish=0;
-    std::size_t emitted=0,received=0;
-    std::string frame,reason;
-    bool broken=false,txStopped=false,rxStopped=false;
+    double start = 0, finish = 0;
+    std::size_t emitted = 0, received = 0;
+    std::string frame, reason;
+    bool broken = false, txStopped = false, rxStopped = false;
 };
 class Executor
 {
     std::optional<Attempt> active;
     std::mt19937 errors;
-public:
-    explicit Executor(unsigned seed):errors(seed) {}
+
+  public:
+    explicit Executor(unsigned seed) : errors(seed) {}
     const std::optional<Attempt>& Active() const { return active; }
-    bool Prepare(Network& net,const Station& s,const Job& j,double now,Attempt& op,std::string& reason);
-    void Start(Network& net,Attempt op);
-    void Advance(Network& net,Metrics& stats,double now,double t);
-    Attempt Finish(Network& net);
+    bool Prepare(const Network& net, const Station& station, const Job& job, double now, Attempt& attempt,
+                 std::string& reason);
+    void Start(Station& sender, Station& receiver, Attempt attempt);
+    void AdvancePower(const Network&, Station&, Metrics&, double now, double end);
+    void AdvanceSignal(const Network&, Metrics&, double now, double end, Phase phase);
+    Attempt Finish(Station& sender, Station& receiver);
 };
-}
+} // namespace solar

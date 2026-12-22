@@ -1,5 +1,6 @@
 #pragma once
 #include "DynamicGraph.hpp"
+#include "../lab1/Stack.hpp"
 
 enum class SearchStatus { Found, UnknownVertex, InactiveStart, Unreachable };
 

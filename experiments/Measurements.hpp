@@ -15,7 +15,7 @@ struct Measurement
     double alpha=0,rate=0,battery=0;
     bool relay=true;
     int total=0, onTime=0, late=0, expired=0, pending=0;
-    int failures=0, retries=0, noRoute=0, frames=0;
+    int failures=0, retries=0, noRoute=0, frames=0,refused=0,limited=0;
     std::size_t useful=0;
     double elapsed=0, wait=0, energy=0;
     std::string date,strategy;
@@ -43,7 +43,7 @@ struct Measurement
     {
         out<<"variant,date,environment_seed,error_seed,alpha_s,rate_factor,battery_factor,relays,"
               "tasks,on_time,late,expired,pending,on_time_pct,mean_s,queue_wait_s,useful_bytes,"
-              "operation_j,retries,frames,failed_frames,no_route_decisions,strategy,first_only,scenario,emitted_bytes,received_bytes\n";
+              "operation_j,retries,frames,failed_frames,no_route_decisions,strategy,first_only,scenario,emitted_bytes,received_bytes,refused_decisions,truncated_searches\n";
     }
     void Write(std::ostream& out) const
     {
@@ -52,7 +52,7 @@ struct Measurement
            <<','<<expired<<','<<pending<<','<<Success()<<',';
         if (std::isfinite(Mean())) out<<Mean();
         out<<','<<wait<<','<<useful<<','<<energy<<','<<retries<<','<<frames<<','<<failures<<','<<noRoute
-           <<','<<strategy<<','<<firstOnly<<','<<scenario<<','<<emitted<<','<<received<<'\n';
+           <<','<<strategy<<','<<firstOnly<<','<<scenario<<','<<emitted<<','<<received<<','<<refused<<','<<limited<<'\n';
     }
 };
 }

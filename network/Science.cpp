@@ -32,7 +32,7 @@ std::string Telemetry(const Network& n,const Station& s,double t)
     std::ostringstream out;
     out<<"tdb,station,x_km,y_km,z_km,vx_kms,vy_kms,vz_kms,charge_J,generation_W,free_bytes,episodes\n"
        <<std::setprecision(13)<<Calendar(n.Environment().epoch+t)<<','<<s.id<<','<<p.x<<','<<p.y<<','<<p.z
-       <<','<<v.x<<','<<v.y<<','<<v.z<<','<<s.charge<<','<<n.Generation(s.id,t)<<','<<s.Free()<<','
+       <<','<<v.x<<','<<v.y<<','<<v.z<<','<<s.state.charge<<','<<n.Generation(s.id,t)<<','<<s.Free()<<','
        <<n.Events().GetLength()<<'\n';
     return out.str();
 }

@@ -7,38 +7,38 @@ namespace ui=ImGui;
 
 void GuiApp::Decisions()
 {
-    auto& n=sim->net;
+    auto& n=sim->Net();
     Heading("Решения станции");
     PickStation("Станция",selected);
     auto& st=n.Get(selected);
-    const auto& strategy=StrategyById(sim->policy.strategy);
-    if (ui::BeginCombo("Стратегия",strategy.name))
-    {
-        for (auto& option:Strategies())
-            if (ui::Selectable(option.name,sim->policy.strategy==option.id))
-            {
-                sim->policy.strategy=option.id;
-                pending=[this]{sim->Changed();};
-            }
+    auto policy=sim->GetPolicy();
+    bool changed=false;
+    if (ui::BeginCombo("Стратегия",StrategyById(policy.strategy).name)){
+        for(const auto& option:Strategies()) if(ui::Selectable(option.name,policy.strategy==option.id)){
+            policy.strategy=option.id;
+            changed=true;
+        }
         ui::EndCombo();
     }
-    if (strategy.usesRisk)
-    {
-        bool edited=ui::InputDouble("Штраф, с",&sim->policy.alpha,60,600,"%.0f");
-        if (edited) sim->policy.alpha=std::clamp(sim->policy.alpha,0.,1e7);
-        edited|=ui::Checkbox("Риск только первого перехода",&sim->policy.firstOnly);
-        if (edited) sim->Changed();
+    if(StrategyById(policy.strategy).usesRisk){
+        if (ui::InputDouble("Штраф, с",&policy.alpha,60,600,"%.0f")){
+            policy.alpha=std::clamp(policy.alpha,0.,1e7);
+            changed=true;
+        }
+        changed|=ui::Checkbox("Риск только первого перехода",&policy.firstOnly);
     }
+    if(changed) pending=[this,policy]{sim->SetPolicy(policy);};
     ui::Separator();
     Overline("ОЧЕРЕДЬ");
     if (!st.queue.GetLength()) Note("Очередь пуста");
     for (auto& j:st.queue)
         ui::Text("№%llu  %s   приор. %d    +%.0f с",(unsigned long long)j.request.id,
-                 KindName(j.kind),j.request.priority,std::max(0.,j.wake-sim->now));
+                 KindName(j.kind),j.request.priority,std::max(0.,j.wake-sim->Now()));
     ui::Separator();
     Overline("ПОСЛЕДНИЙ РАСЧЁТ");
     Note(st.decision.empty() ? "Планов пока нет" : st.decision.c_str());
     auto& choice=st.last;
+    if(choice.truncated) Note("Бюджет поиска исчерпан. Рассмотрена часть вариантов.");
     for (std::size_t i=0;i<choice.alternatives.GetLength();++i)
     {
         auto& p=choice.alternatives.Get(i);
@@ -71,7 +71,7 @@ void GuiApp::Comparison()
     Heading("Сравнение стратегий");
     ui::Combo("Эксперимент",&trialScenario,TrialNames,int(std::size(TrialNames)));
     ui::Text("Среда %u    Ошибки %u",config.environment,config.errors);
-    ui::Text("Штраф %.0f с    Ретрансляторы %s",sim->policy.alpha,(trialScenario!=int(TrialScenario::EarthMars) || config.relay) ? "да" : "нет");
+    ui::Text("Штраф %.0f с    Ретрансляторы %s",sim->GetPolicy().alpha,(trialScenario!=int(TrialScenario::EarthMars) || config.relay) ? "да" : "нет");
     if (experiment && !experiment->Done())
     {
         ui::ProgressBar(float(experiment->Progress()),{-1,14});
@@ -82,7 +82,7 @@ void GuiApp::Comparison()
         running=false;
         pending=[this]{
             Config test=config;
-            test.policy.alpha=sim->policy.alpha;
+            test.policy.alpha=sim->GetPolicy().alpha;
             experiment=std::make_unique<Experiment>(test,TrialScenario(trialScenario));
         };
     }
@@ -105,6 +105,7 @@ void GuiApp::Comparison()
         if (std::isfinite(r.Mean())) ui::Text("Среднее время %.1f с",r.Mean());
         ui::Text("Ожидание %.1f с    %.1f Дж",r.wait,r.energy);
         ui::Text("%zu Б   /   %d повторов   /   %d сбоев",r.useful,r.retries,r.failures);
+        ui::Text("Отказы %d    Лимит поиска %d",r.refused,r.limited);
         ui::Text("Опоздали %d    Истекли %d",r.late,r.expired);
     }
 }
@@ -134,9 +135,9 @@ void GuiApp::Setup()
     ui::Separator();
     Overline("ТЕКУЩАЯ СЕТЬ");
     auto& s=*sim;
-    ui::Text("%zu вершин     %zu дуг",s.net.Topology().GetVertexCount(),s.net.Topology().GetArcCount());
-    ui::Text("Время %.2f с     Версия %llu",s.now,(unsigned long long)s.net.Topology().GetVersion());
-    auto& m=s.protocol.metrics;
+    ui::Text("%zu вершин     %zu дуг",s.Net().Topology().GetVertexCount(),s.Net().Topology().GetArcCount());
+    ui::Text("Время %.2f с     Версия %llu",s.Now(),(unsigned long long)s.Net().Topology().GetVersion());
+    auto& m=s.Transport().metrics;
     ui::Text("Передано %zu Б    Принято %zu Б",m.emitted,m.received);
     ui::Text("Срывы %d    Повторы %d",m.errors,m.retries);
     ui::Text("Расход на операции %.1f Дж",m.joules);

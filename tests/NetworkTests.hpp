@@ -19,7 +19,7 @@ inline void TestNetwork()
     Check(n.Topology().IsArcActive(a,b) && n.Topology().GetArcId(a,b)==id,"Recovery");
     n.Connect(a,b,false); n.Refresh(10);
     Check(!n.Topology().IsArcActive(a,b) && n.Topology().IsArcActive(b,a),"One way");
-    NetworkFixture::StationAt(n,a).area=0; NetworkFixture::StationAt(n,a).independent=0;
+    NetworkFixture::StationAt(n,a).settings.area=0; NetworkFixture::StationAt(n,a).settings.independent=0;
     Check(n.Charge(a,100,0,10)==50,"Battery");
     NetworkFixture::AddEvent(n,{2,{Hazard::Noise,0,1,5,a},16});
     Check(!n.CanReceive(a,b,0,{14,20}) && n.CanReceive(a,b,0,{14,16}),
