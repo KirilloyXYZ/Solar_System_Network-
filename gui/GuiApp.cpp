@@ -96,6 +96,7 @@ void GuiApp::StartFailure()
     Reset(Scene::Failure);
     failureTask = Showcase::RequestImage(*sim);
     Watch(failureTask);
+    autoSpeed = true;
     running = true;
 }
 

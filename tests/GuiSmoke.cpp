@@ -131,6 +131,8 @@ struct GuiSmoke
         using namespace solar;
         app.pauseOnSend = true;
         app.StartFailure();
+        Require(app.schematic && app.autoSpeed && !app.autoCamera, "Failure starts in auto tempo on the graph");
+        app.autoSpeed = false;
         app.speed = 50000;
         bool primary = false, rerouted = false, forwarded = false, ack = false;
         for (int i = 0; i < 500 && app.playback.Time() < 2000; ++i)
@@ -151,15 +153,33 @@ struct GuiSmoke
             Require(p && std::abs(p->front - .5) < 1e-5 && !p->receiving, "Real hop direction and light time");
             app.running = true;
         }
-        Require(primary && rerouted && forwarded && ack && app.playback.Time() >= 2000, "Full GUI replay");
+        Require(!app.autoSpeed && primary && rerouted && forwarded && ack && app.playback.Time() >= 2000,
+                "Full GUI replay at manual speed");
         Require(std::abs(app.sim->Transport().results.Get(0).delivered - 1503.55) < .01,
                 "Planar failure delivery timing");
         const double pausedDelivery = app.sim->Transport().results.Get(0).delivered;
         app.pauseOnSend = false;
         app.StartFailure();
-        app.speed = 50000;
-        for (int i = 0; i < 500 && app.playback.Time() < 2000; ++i)
+        int moving = 0, hops = 0;
+        for (int i = 0; i < 5000 && app.autoSpeed; ++i)
+        {
             GuiBenchmark::Frame(app);
+            Require(app.schematic && !app.autoCamera, "Failure keeps the graph visible");
+            if (auto& a = app.sim->Active(); a && !a->job.Local())
+            {
+                auto pulse = mapview::Signal(*a, app.playback.Time());
+                if (pulse && pulse->front > .1f && pulse->front < .9f) ++moving;
+            }
+            else if (moving)
+            {
+                Require(moving >= 10, "Pulse crossed the link too quickly");
+                ++hops;
+                moving = 0;
+            }
+        }
+        // One failed command, then three hops each for command, manifest, two blocks and ACK.
+        Require(hops == 16 && std::isfinite(app.sim->Transport().Lookup(app.mission).confirmed),
+                "Every failure demo hop was visible through acknowledgement");
         Require(app.sim->Transport().results.Get(0).delivered == pausedDelivery,
                 "Continuous and paused replay agree");
         app.Reset(GuiApp::Scene::Free);
