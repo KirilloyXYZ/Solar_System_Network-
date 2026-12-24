@@ -162,86 +162,48 @@ struct Earlier
     }
 };
 
-// Without resource constraints we can use the library search for the suffix.
-// Keep every final window of the resulting route for alternative evaluators.
-static void CompleteContacts(const SearchRequest& request, Plan prefix, const CandidateSink& consider)
+// A relay adds an address to the frame. Even without energy constraints, a later
+// arrival with a smaller frame may be the only one that fits the next window.
+template<bool CheckResources>
+static void TemporalSearch(const SearchRequest& request, const CandidateSink& consider)
 {
     const auto& graph = request.network.graph;
-    const auto first = prefix.hops.Get(0);
-    auto rule = [&](View arc, double ready, const Hop* previous)
-    {
-        std::optional<Transition<Hop>> best;
-        if (Allowed(request, arc, prefix))
-            Options(request, arc, ready, previous ? previous : &first, false,
-                    [&](Hop hop)
-                    {
-                        if (!best || hop.ready < best->ready)
-                            best = Transition<Hop>{hop.tx.begin, hop.ready, hop};
-                    });
-        return best;
-    };
-    auto path = FindEarliestArrival<Hop>(graph, first.to, request.job.destination, first.ready, rule);
-    if (path.status != SearchStatus::Found) return;
-    for (std::size_t i = 0; i + 1 < path.steps.GetLength(); ++i)
-        prefix.hops.Append(path.steps.Get(i)->transition.data);
-    const auto& last = path.steps.Get(path.steps.GetLength() - 1);
-    const auto& previous = prefix.hops.Get(prefix.hops.GetLength() - 1);
-    graph.ForEachOutgoing(
-        last->from,
-        [&](View arc)
-        {
-            if (arc.id != last->id) return;
-            Options(request, arc, previous.ready, &previous, false,
-                    [&](Hop hop)
-                    {
-                        Plan candidate = prefix;
-                        candidate.hops.Append(hop);
-                        consider(std::move(candidate));
-                    });
-        },
-        ArcFilter::All);
-}
-
-static void Temporal(const SearchRequest& request, const CandidateSink& consider, bool resources)
-{
-    auto& graph = request.network.graph;
     BinaryHeap<Plan, Earlier> directions, alternatives;
     auto expand = [&](const Plan& prefix)
     {
-        const Hop* previous = prefix.hops.GetLength() ? &prefix.hops.Get(prefix.hops.GetLength() - 1) : nullptr;
+        const auto& hops = prefix.hops;
+        const Hop* previous = hops.GetLength() ? &hops.Get(hops.GetLength() - 1) : nullptr;
         Address current = previous ? previous->to : request.origin;
         double ready = previous ? previous->ready : request.now;
-        graph.ForEachOutgoing(
-            *graph.FindVertexIndex(current),
-            [&](View arc)
+
+        auto visit = [&](View arc)
+        {
+            if (!Allowed(request, arc, prefix)) { return; }
+            std::optional<Plan> first;
+            Options(request, arc, ready, previous, CheckResources, [&](const Hop& hop)
             {
-                if (!Allowed(request, arc, prefix)) return;
-                std::optional<Plan> first;
-                Options(request, arc, ready, previous, resources,
-                        [&](Hop hop)
-                        {
-                            Plan candidate = prefix;
-                            candidate.hops.Append(hop);
-                            if (hop.to == request.job.destination)
-                            {
-                                consider(std::move(candidate));
-                                return;
-                            }
-                            // Give each first neighbour a turn before another mode consumes the budget.
-                            if (!previous)
-                            {
-                                if (!first)
-                                {
-                                    first = std::move(candidate);
-                                    return;
-                                }
-                                if (Earlier{}(candidate, *first)) std::swap(candidate, *first);
-                            }
-                            alternatives.Push(std::move(candidate));
-                        });
-                if (first) directions.Push(std::move(*first));
-            },
-            ArcFilter::All);
+                Plan candidate = prefix;
+                candidate.hops.Append(hop);
+                if (hop.to == request.job.destination)
+                {
+                    consider(std::move(candidate));
+                    return;
+                }
+                // Try one path through each first neighbour before using the remaining budget.
+                if (!previous)
+                {
+                    if (!first)
+                    {
+                        first = std::move(candidate);
+                        return;
+                    }
+                    if (Earlier{}(candidate, *first)) { std::swap(candidate, *first); }
+                }
+                alternatives.Push(std::move(candidate));
+            });
+            if (first) { directions.Push(std::move(*first)); }
+        };
+        graph.ForEachOutgoing(*graph.FindVertexIndex(current), visit, ArcFilter::All);
     };
 
     expand({});
@@ -251,25 +213,11 @@ static void Temporal(const SearchRequest& request, const CandidateSink& consider
         if (remaining <= 0)
         {
             request.diagnostics.truncated = true;
-            break;
+            return;
         }
         --remaining;
-        auto prefix = directions.IsEmpty() ? alternatives.Pop() : directions.Pop();
-        if (resources)
-            expand(prefix);
-        else
-            CompleteContacts(request, std::move(prefix), consider);
+        expand(directions.IsEmpty() ? alternatives.Pop() : directions.Pop());
     }
-}
-
-static void ResourceSearch(const SearchRequest& request, const CandidateSink& consider)
-{
-    Temporal(request, consider, true);
-}
-
-static void ContactSearch(const SearchRequest& request, const CandidateSink& consider)
-{
-    Temporal(request, consider, false);
 }
 
 static std::string Deadline(const PlanningContext&, const Job& job, const Plan& plan, double)
@@ -288,9 +236,9 @@ const ArraySequence<RoutingStrategy>& Strategies()
 {
     static const RoutingStrategy presets[] = {
         {"snapshot", "Текущие каналы", Snapshot, {Deadline}, Time, false},
-        {"contacts", "Окна контактов", ContactSearch, {Deadline}, Time, false},
-        {"resources", "Окна и ресурсы", ResourceSearch, {Deadline}, Time, false},
-        {"risk", "Риск всего пути", ResourceSearch, {Deadline}, Risk, true}};
+        {"contacts", "Окна контактов", TemporalSearch<false>, {Deadline}, Time, false},
+        {"resources", "Окна и ресурсы", TemporalSearch<true>, {Deadline}, Time, false},
+        {"risk", "Риск всего пути", TemporalSearch<true>, {Deadline}, Risk, true}};
     static const ArraySequence<RoutingStrategy> registry(presets, std::size(presets));
     return registry;
 }
@@ -314,7 +262,7 @@ Choice Decide(const PlanningContext& context, const Job& job, Address origin, do
     Choice result;
     result.reason = "Нет пути в прогнозе";
     if (!graph.ContainsVertex(goal) || !graph.ContainsVertex(origin) || goal == origin) return result;
-    double end = std::min({now + context.horizon, context.world.Limit(), job.request.expires});
+    double end = std::min(now + context.horizon, job.request.expires);
     double bits = 8. * job.Size();
     double best = INFINITY;
     auto consider = [&](Plan plan)

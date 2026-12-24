@@ -82,6 +82,7 @@ struct Job
     ArraySequence<Address> visited;
     double since = 0, wake = 0;
     bool repeated = false;
+    Address failedNext = 0; // Local retry context, never serialized.
     std::size_t Size() const
     {
         return FrameHeaderSize + 4 * visited.GetLength() + bytes.size() + FrameChecksumSize;
@@ -111,7 +112,7 @@ struct Assembly
     Id version = 0;
     std::string name, hash, bytes;
     ArraySequence<bool> received;
-    std::size_t count = 0;
+    std::size_t count = 0, accepted = 0;
     bool done = false;
 };
 struct StationSettings

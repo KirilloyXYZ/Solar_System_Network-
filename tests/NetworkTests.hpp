@@ -6,8 +6,8 @@ inline void TestNetwork()
     using namespace solar;
     auto model=std::make_unique<Network>();
     auto& n=*model;
-    auto a=n.Add("A",{3,0,0,1000});
-    auto b=n.Add("B",{3,1,0,1000});
+    auto a = n.Add("A", {3, 0, 1000});
+    auto b = n.Add("B", {3, 1, 1000});
     n.SetForecast(1200);
     n.Refresh(0);
     Check(n.Topology().IsArcActive(a,b),"Line of sight");
@@ -32,12 +32,12 @@ inline void TestNetwork()
 
     auto occultation=std::make_unique<Network>();
     auto& crossing=*occultation;
-    Site left{3,0,0,1000},right{3,1,0,1000};
+    Site left{3, 0, 1000}, right{3, 1, 1000};
     a=crossing.Add("Left",left); b=crossing.Add("Right",right);
     crossing.SetForecast(60,60);
     const auto& world=crossing.Environment();
     auto centre=[&](double t){ return (world.Position(left,t)+world.Position(right,t))*.5; };
-    auto normal=(world.Position(left,0)-world.Position(right,0)).Cross({0,0,1}).Unit();
+    auto normal = (world.Position(left, 0) - world.Position(right, 0)).Perpendicular().Unit();
     crossing.Launch("Crossing",{centre(0)-normal*15,centre(1)-centre(0)+normal},2,0,true);
     crossing.Refresh(0);
     const auto& windows=crossing.Topology().GetArcData(a,b).contacts;

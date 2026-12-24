@@ -83,7 +83,7 @@ bool Network::CanStart(const Hop& hop, const Job& job, double now, std::string& 
         hop.rx.begin != rxStart || hop.rx.end != rxStart + duration ||
         hop.ready != hop.rx.end + FrameProcessingTime)
         return fail("Параметры передачи изменились");
-    if (hop.tx.begin < hop.window.begin || hop.ready > world.Limit() || hop.tx.end > hop.window.end ||
+    if (hop.tx.begin < hop.window.begin || hop.tx.end > hop.window.end ||
         !forecast.CanUse(*this, hop.from, hop.to, hop.mode, hop.tx, Phase::Transmit) ||
         !CanReceive(hop.from, hop.to, hop.mode, hop.rx))
         return fail("Окно закрыто");

@@ -9,7 +9,7 @@ void GuiApp::Decisions()
 {
     auto& n=sim->Net();
     Heading("Решения станции");
-    PickStation("Станция",selected);
+    if (PickStation("Станция", selected)) highlight = true;
     auto& st=n.Get(selected);
     auto policy=sim->GetPolicy();
     bool changed=false;
@@ -33,7 +33,7 @@ void GuiApp::Decisions()
     if (!st.queue.GetLength()) Note("Очередь пуста");
     for (auto& j:st.queue)
         ui::Text("№%llu  %s   приор. %d    +%.0f с",(unsigned long long)j.request.id,
-                 KindName(j.kind),j.request.priority,std::max(0.,j.wake-sim->Now()));
+                 KindName(j.kind),j.request.priority,std::max(0.,j.wake-playback.Time()));
     ui::Separator();
     Overline("ПОСЛЕДНИЙ РАСЧЁТ");
     Note(st.decision.empty() ? "Планов пока нет" : st.decision.c_str());
@@ -68,6 +68,24 @@ void GuiApp::Decisions()
 
 void GuiApp::Comparison()
 {
+    if (!experiment || experiment->Done())
+    {
+        if (ui::Button("Отказ ретранслятора", {-1, 0})) ui::OpenPopup("Запуск демо");
+        if (ui::BeginPopup("Запуск демо"))
+        {
+            ui::TextUnformatted("Сбросить сеть для опыта с шестью станциями?");
+            ui::TextUnformatted("После излучения команды откажет ретранслятор №2.");
+            if (Primary("Запустить"))
+            {
+                pendingUi = [this] { StartFailure(); };
+                ui::CloseCurrentPopup();
+            }
+            ui::SameLine();
+            if (ui::Button("Отмена")) ui::CloseCurrentPopup();
+            ui::EndPopup();
+        }
+        ui::Separator();
+    }
     Heading("Сравнение стратегий");
     ui::Combo("Эксперимент",&trialScenario,TrialNames,int(std::size(TrialNames)));
     ui::Text("Среда %u    Ошибки %u",config.environment,config.errors);
@@ -80,14 +98,14 @@ void GuiApp::Comparison()
     else if (Primary("Сравнить стратегии",{-1,0}))
     {
         running=false;
-        pending=[this]{
+        pendingUi=[this]{
             Config test=config;
             test.policy.alpha=sim->GetPolicy().alpha;
             experiment=std::make_unique<Experiment>(test,TrialScenario(trialScenario));
         };
     }
     if (!experiment) return;
-    if (experiment->Done() && ui::Button("Выгрузить CSV")) pending=[this]{
+    if (experiment->Done() && ui::Button("Выгрузить CSV")) pendingUi=[this]{
         if (auto path=ChooseBenchmarkCsv())
         {
             std::ofstream out(*path);
@@ -113,30 +131,57 @@ void GuiApp::Comparison()
 void GuiApp::Setup()
 {
     Heading("Новый сценарий");
-    Note("Эфемериды охватывают 2027 год. Начало сценария задаётся с 1 января по 30 декабря.");
-    ui::InputText("Дата TDB",date,sizeof(date));
-    ui::InputScalar("Среда",ImGuiDataType_U32,&config.environment);
-    ui::InputScalar("Ошибки",ImGuiDataType_U32,&config.errors);
-    if (ui::InputDouble("Частота, x",&config.rate,.1,1,"%.2f"))
-        config.rate=std::clamp(config.rate,0.,30.);
-    if (ui::InputDouble("Батарея, x",&config.battery,.1,1,"%.3f"))
-        config.battery=std::clamp(config.battery,.001,20.);
-    ui::Checkbox("Два ретранслятора",&config.relay);
-    Note("Сравнение начинает каждый прогон с выбранного сценария. В двух сценариях с альтернативными маршрутами участвуют оба ретранслятора.");
+    ui::Combo("Сеть", &nextScene, "Демонстрация\0Свободный\0");
+    Note(nextScene == 0
+             ? "Восемь станций. Старт с нулевых суток. Движение продолжается без ограничения по дате."
+             : "Один центр на Земле. Добавляйте узлы в разделе «Станции» и дуги в разделе «Каналы».");
+    if (experiment && !experiment->Done()) Note("Сначала остановите сравнение.");
+    ui::BeginDisabled(experiment && !experiment->Done());
+    if (nextScene || ui::CollapsingHeader("Параметры сравнения"))
+    {
+        ui::InputScalar("Стартовые сутки", ImGuiDataType_U32, &config.startDay);
+        ui::InputScalar("Среда", ImGuiDataType_U32, &config.environment);
+        ui::InputScalar("Ошибки", ImGuiDataType_U32, &config.errors);
+        if (ui::InputDouble("Частота, x", &config.rate, .1, 1, "%.2f"))
+            config.rate = std::clamp(config.rate, 0., 30.);
+        if (ui::InputDouble("Батарея, x", &config.battery, .1, 1, "%.3f"))
+            config.battery = std::clamp(config.battery, .001, 20.);
+        ui::Checkbox("Два ретранслятора для сравнения", &config.relay);
+        Note("Сравнение начинает каждый прогон с выбранного сценария. В двух сценариях с альтернативными "
+             "маршрутами участвуют оба ретранслятора.");
+    }
     if (Primary("Начать заново")) ui::OpenPopup("Новый сценарий");
     if (ui::BeginPopup("Новый сценарий"))
     {
         ui::TextUnformatted("Текущие задания и файлы будут сброшены.");
-        if (ui::Button("Создать")) { pending=[this]{Reset();}; ui::CloseCurrentPopup(); }
+        if (ui::Button("Создать"))
+        {
+            pendingUi = [this] { Reset(nextScene ? Scene::Free : Scene::Demo); };
+            ui::CloseCurrentPopup();
+        }
+        if (!nextScene)
+        {
+            ui::SameLine();
+            if (ui::Button("Создать на паузе"))
+            {
+                pendingUi = [this]
+                {
+                    Reset();
+                    running = false;
+                };
+                ui::CloseCurrentPopup();
+            }
+        }
         ui::SameLine();
         if (ui::Button("Отмена")) ui::CloseCurrentPopup();
         ui::EndPopup();
     }
     ui::Separator();
+    ui::EndDisabled();
     Overline("ТЕКУЩАЯ СЕТЬ");
     auto& s=*sim;
-    ui::Text("%zu вершин     %zu дуг",s.Net().Topology().GetVertexCount(),s.Net().Topology().GetArcCount());
-    ui::Text("Время %.2f с     Версия %llu",s.Now(),(unsigned long long)s.Net().Topology().GetVersion());
+    ui::Text("%zu вершин     %zu дуг",s.Net().Current().GetVertexCount(),s.Net().Current().GetArcCount());
+    ui::Text("Время %.2f с     Версия %llu",playback.Time(),(unsigned long long)s.Net().Current().GetVersion());
     auto& m=s.Transport().metrics;
     ui::Text("Передано %zu Б    Принято %zu Б",m.emitted,m.received);
     ui::Text("Срывы %d    Повторы %d",m.errors,m.retries);

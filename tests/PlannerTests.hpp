@@ -9,13 +9,13 @@ inline void TestPlanner()
     Check(UnionDuration(times)==15,"Risk union");
     auto net=std::make_unique<Network>();
     auto& n=*net;
-    auto a=n.Add("A",{3,0,0,1000},false), b=n.Add("B",{3,1,0,1000},false);
-    auto c=n.Add("C",{3,2,0,1000},false);
+    auto a = n.Add("A", {3, 0, 1000}, false), b = n.Add("B", {3, 1, 1000}, false);
+    auto c = n.Add("C", {3, 2, 1000}, false);
     n.SetForecast(1200); n.Connect(a,b,true); n.Connect(b,c,true); n.Refresh(0);
     Job j; j.destination=c; j.request.expires=1200;
     Channel profile;
-    profile.contacts.Append({0,{10,20},0,0});
-    profile.contacts.Append({1,{50,60},0,0});
+    profile.contacts.Append({0, {10, 20}});
+    profile.contacts.Append({1, {50, 60}});
     NetworkFixture::SetProfile(n,b,c,profile);
     auto choice=Decide(n,j,a,0,{});
     Check(choice.selected>=0 && choice.alternatives.Get(choice.selected).hops.Get(1).tx.begin==10,"Early");

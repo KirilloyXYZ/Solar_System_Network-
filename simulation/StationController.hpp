@@ -15,13 +15,14 @@ struct StationAction
 class StationController
 {
   public:
-    static constexpr double AgingInterval = 600, RetryInterval = 300, OfflineInterval = 120, FailureDelay = 60;
+    static constexpr double AgingInterval = 600, RetryInterval = 300, OfflineInterval = 120;
     static double RetryAt(const PlanningContext& context, double now)
     {
         return std::min(now + RetryInterval, context.NextChange(now));
     }
     static void WaitOffline(Station& station, const PlanningContext& context, double now)
     {
+        station.last = {};
         station.decision = "Станция недоступна";
         auto wake = std::min(now + OfflineInterval, context.NextChange(now));
         for (auto& job : station.queue)
@@ -32,18 +33,20 @@ class StationController
     {
         const auto& queue = station.queue;
         std::size_t index = queue.GetLength();
-        auto priority = [&](const Job& candidate)
-        { return candidate.request.priority + floor((now - candidate.since) / AgingInterval); };
+        double bestPriority = -INFINITY;
         for (std::size_t i = 0; i < queue.GetLength(); ++i)
         {
-            auto& candidate = queue.Get(i);
-            if (candidate.wake > now) continue;
-            if (index == queue.GetLength() || priority(candidate) > priority(queue.Get(index)) ||
-                (priority(candidate) == priority(queue.Get(index)) &&
-                 candidate.request.deadline < queue.Get(index).request.deadline))
+            const auto& candidate = queue.Get(i);
+            if (candidate.wake > now) { continue; }
+            double priority = candidate.request.priority + std::floor((now - candidate.since) / AgingInterval);
+            if (index == queue.GetLength() || priority > bestPriority ||
+                (priority == bestPriority && candidate.request.deadline < queue.Get(index).request.deadline))
+            {
+                bestPriority = priority;
                 index = i;
+            }
         }
-        if (index == queue.GetLength()) return {};
+        if (index == queue.GetLength()) { return {}; }
         StationAction action{index, {}, {}};
         const auto& job = queue.Get(index);
         if (!job.Local())

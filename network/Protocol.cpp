@@ -1,47 +1,9 @@
 #include "Protocol.hpp"
 #include "Science.hpp"
-#include <CommonCrypto/CommonDigest.h>
-#include <iomanip>
 #include <sstream>
+
 namespace solar
 {
-std::uint32_t Crc32c(std::string_view bytes)
-{
-    std::uint32_t crc = ~0u;
-    for (unsigned char c : bytes)
-    {
-        crc ^= c;
-        for (int i = 0; i < 8; ++i)
-            crc = (crc >> 1) ^ ((crc & 1) ? 0x82f63b78u : 0);
-    }
-    return ~crc;
-}
-
-std::string Sha256(std::string_view bytes)
-{
-    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
-    if (bytes.size() > UINT32_MAX) throw std::length_error("Слишком большой файл");
-    CC_SHA256(bytes.data(), CC_LONG(bytes.size()), digest);
-    std::ostringstream out;
-    for (auto x : digest)
-        out << std::hex << std::setfill('0') << std::setw(2) << int(x);
-    return out.str();
-}
-
-Result& Protocol::Lookup(Id id)
-{
-    for (auto& request : results)
-        if (request.request.id == id) return request;
-    throw std::out_of_range("Нет задания");
-}
-
-const Result& Protocol::Lookup(Id id) const
-{
-    for (auto& request : results)
-        if (request.request.id == id) return request;
-    throw std::out_of_range("Нет задания");
-}
-
 Job Protocol::Message(Kind kind, const Request& request, Address to, double now, Id version) const
 {
     Job job;
@@ -60,28 +22,35 @@ Id Protocol::Submit(Network& network, Request request, double now, bool local)
     auto& client = network.MutableStation(request.client);
     auto& worker = network.MutableStation(request.worker);
     if (!worker.settings.science && request.science != Kind::Fetch) throw std::invalid_argument("Нет прибора");
+    if (request.science == Kind::Camera)
+    {
+        // The observed body triggers the shot. The camera belongs to the worker.
+        request.target = CameraTarget(network.Environment(), worker.site, now);
+    }
     if ((request.science != Kind::Telemetry && request.science != Kind::Camera &&
          request.science != Kind::Fetch) ||
         !std::isfinite(request.expires) || std::isnan(request.deadline) || request.target < 0 ||
         request.target >= network.Environment().Count() || request.expires <= now)
         throw std::invalid_argument("Проверьте параметры задания");
-    request.id = nextTask;
+    request.id = results.GetLength() + 1;
     request.created = now;
     bool remote = !local && client.id != worker.id;
     auto job = Message(remote ? Kind::Command : request.science, request, request.worker, now);
     if (remote && client.Free() < job.Size()) throw std::runtime_error("Нет памяти для команды");
-    (local ? worker : client).queue.Append(job);
+    auto& queue = (local ? worker : client).queue;
+    queue.Append(std::move(job));
     try
     {
         results.Append({request});
+        Lookup(request.id).direct = local;
+        expirations.Push({request.expires, request.id});
     }
     catch (...)
     {
-        auto& q = (local ? worker : client).queue;
-        q.RemoveAt(q.GetLength() - 1);
+        if (results.GetLength() == request.id) { results.RemoveAt(request.id - 1); }
+        queue.RemoveAt(queue.GetLength() - 1);
         throw;
     }
-    ++nextTask;
     return request.id;
 }
 
@@ -117,58 +86,99 @@ void Protocol::Manifest(Station& station, Outbox& box, double now)
         station.decision = "Недостаточно памяти для описания файла";
         return;
     }
-    station.queue.Append(job);
+    station.queue.Append(std::move(job));
     box.retry = INFINITY; // Start the timer only when transmission begins.
 }
 
-void Protocol::OnStarted(Station& sender, const Job& job, double now)
+bool Protocol::OnStarted(Station& sender, const Job& job, double now)
 {
-    if (job.repeated) ++metrics.retries;
-    if (job.kind != Kind::Manifest || sender.id != job.request.worker) return;
-    for (auto& box : sender.sent)
-        if (box.request.id == job.request.id && box.version == job.version)
+    metrics.wait += now - job.since;
+    if (!job.Local()) { ++metrics.frames; }
+    bool retry = job.repeated;
+    if (retry && job.kind == Kind::Command)
+    {
+        auto& result = Lookup(job.request.id);
+        result.retry = result.plan;
+    }
+    if (job.kind == Kind::Manifest && sender.id == job.request.worker)
+    {
+        for (auto& box : sender.sent)
         {
-            if (box.manifestSent) ++metrics.retries;
+            if (box.request.id != job.request.id || box.version != job.version) { continue; }
+            retry = box.manifestSent;
             box.manifestSent = true;
             box.retry = now + timeout;
-            return;
+            break;
         }
+    }
+    if (retry) { ++metrics.retries; }
+    return retry;
 }
 
-void Protocol::Fill(Station& station, Outbox& box, double now)
+void Protocol::OnFailure(Station& station, Job& job, Address next, const std::string& reason, double now)
 {
-    auto file = station.Find(box.version);
-    if (!file || box.confirmed || !box.manifestSent) return;
-    constexpr std::size_t blockBatch = 8;
-    while (box.cursor < box.pending.GetLength())
+    ++metrics.errors;
+    auto& result = Lookup(job.request.id);
+    result.interrupted = result.plan;
+    result.failure = reason;
+    result.retry = {};
+
+    // File blocks are recovered through the manifest and missing-block reports.
+    if (!job.Local() && job.kind != Kind::Command) { return; }
+    job.since = now;
+    job.wake = now + FailureDelay;
+    job.repeated = true;
+    job.failedNext = next;
+    station.queue.Append(job);
+}
+
+// Returns true when all blocks of this pass have entered the queue.
+bool Protocol::QueueBlocks(Station& station, Outbox& box, double now)
+{
+    constexpr std::size_t maxQueued = 8;
+    const auto* file = station.Find(box.version);
+    if (!file) { return false; }
+    // Only retransmissions need an explicit list of indices.
+    auto count = box.repairing ? box.pending.GetLength() : Blocks(file->bytes.size());
+    if (box.cursor >= count) { return true; }
+
+    auto sameFile = [&](const Job& job)
     {
-        auto index = box.pending.Get(box.cursor);
-        Job job = Message(Kind::Block, box.request, box.request.client, now, file->id);
-        job.index = index;
-        job.repeated = box.repairing;
-        bool queued = false;
-        for (const auto& existing : station.queue)
-            if (existing.kind == Kind::Block && existing.request.id == job.request.id &&
-                existing.version == job.version && existing.index == index)
-            {
-                queued = true;
-                break;
-            }
-        if (queued)
+        return job.kind == Kind::Block && job.request.id == box.request.id && job.version == box.version;
+    };
+    auto& queue = station.queue;
+    std::size_t queued = std::count_if(queue.begin(), queue.end(), sameFile);
+    if (queued >= maxQueued) { return false; }
+
+    auto free = station.Free();
+    while (queued < maxQueued && box.cursor < count)
+    {
+        auto index = box.repairing ? box.pending.Get(box.cursor) : box.cursor;
+        // A missing-block report can arrive while the original block is still queued.
+        auto sameBlock = [&](const Job& job) { return sameFile(job) && job.index == index; };
+        if (box.repairing && std::any_of(queue.begin(), queue.end(), sameBlock))
         {
             ++box.cursor;
             continue;
         }
-        job.bytes = file->bytes.substr(index * BlockSize, BlockSize);
-        if (station.Free() < job.Size())
+        Job job = Message(Kind::Block, box.request, box.request.client, now, file->id);
+        job.index = index;
+        job.repeated = box.repairing;
+        auto offset = index * BlockSize;
+        auto size = std::min(BlockSize, file->bytes.size() - offset);
+        auto required = job.Size() + size;
+        if (free < required)
         {
             station.decision = "Недостаточно памяти для блока";
             break;
         }
-        station.queue.Append(job);
+        job.bytes.assign(file->bytes, offset, size);
+        queue.Append(std::move(job));
+        free -= required;
+        ++queued;
         ++box.cursor;
-        if (box.cursor % blockBatch == 0) break;
     }
+    return box.cursor == count;
 }
 
 void Protocol::Execute(Network& network, Station& station, const Request& request, double now)
@@ -199,11 +209,10 @@ void Protocol::Execute(Network& network, Station& station, const Request& reques
             Outbox box;
             box.request = request;
             box.version = version;
-            for (std::size_t i = 0; i < Blocks(file->bytes.size()); ++i)
-                box.pending.Append(i);
             Manifest(station, box, now);
             station.sent.Append(std::move(box));
         }
+        result.version = version;
         result.executed = now;
     }
     catch (...)
@@ -217,36 +226,38 @@ void Protocol::Execute(Network& network, Station& station, const Request& reques
 
 void Protocol::Complete(Station& station, Assembly& assembly, double now)
 {
-    if (assembly.done || assembly.count == assembly.received.GetLength())
+    if (!assembly.done && assembly.count == assembly.received.GetLength())
     {
-        if (!assembly.done && Sha256(assembly.bytes) != assembly.hash)
+        if (Sha256(assembly.bytes) == assembly.hash)
         {
-            assembly.count = 0;
-            for (auto& bit : assembly.received)
-                bit = false;
+            auto& result = Lookup(assembly.request.id);
+            auto size = assembly.bytes.size();
+            if (!station.Find(assembly.version))
+            {
+                station.files.Append({assembly.version, assembly.name, {}, assembly.hash, assembly.request.id});
+                station.files.Get(station.files.GetLength() - 1).bytes.swap(assembly.bytes);
+            }
+            else { std::string().swap(assembly.bytes); }
+            result.delivered = now;
+            result.bytes = size;
+            assembly.done = true;
         }
         else
         {
-            if (!assembly.done)
-            {
-                auto& result = Lookup(assembly.request.id);
-                if (!station.Find(assembly.version))
-                    station.files.Append(
-                        {assembly.version, assembly.name, assembly.bytes, assembly.hash, assembly.request.id});
-                result.delivered = now;
-                result.bytes = assembly.bytes.size();
-                std::string().swap(assembly.bytes);
-                assembly.done = true;
-            }
-            auto ack = Message(Kind::Ack, assembly.request, assembly.request.worker, now, assembly.version);
-            if (station.Free() >= ack.Size()) station.queue.Append(ack);
-            return;
+            assembly.count = assembly.accepted = 0;
+            for (auto& bit : assembly.received) { bit = false; }
         }
+    }
+    if (assembly.done)
+    {
+        auto ack = Message(Kind::Ack, assembly.request, assembly.request.worker, now, assembly.version);
+        if (station.Free() >= ack.Size()) { station.queue.Append(std::move(ack)); }
+        return;
     }
     auto missing = Message(Kind::Missing, assembly.request, assembly.request.worker, now, assembly.version);
     for (std::size_t i = 0; i < assembly.received.GetLength(); ++i)
         if (!assembly.received.Get(i)) missing.bytes += std::to_string(i) + " ";
-    if (station.Free() >= missing.Size()) station.queue.Append(missing);
+    if (station.Free() >= missing.Size()) station.queue.Append(std::move(missing));
 }
 
 void Protocol::Receive(Station& station, Job job, double now)
@@ -258,7 +269,7 @@ void Protocol::Receive(Station& station, Job job, double now)
     if (station.id != job.destination)
     {
         job.since = job.wake = now;
-        if (station.settings.relay && station.Free() >= job.Size()) station.queue.Append(job);
+        if (station.settings.relay && station.Free() >= job.Size()) station.queue.Append(std::move(job));
         return;
     }
     switch (job.kind)
@@ -309,6 +320,7 @@ void Protocol::ReceiveFeedback(Station& station, const Job& job, double now)
             if (job.kind == Kind::Ack)
             {
                 box.confirmed = true;
+                Lookup(request.id).confirmed = now;
                 for (auto i = station.queue.GetLength(); i > 0; --i)
                 {
                     const auto& queued = station.queue.Get(i - 1);
@@ -334,47 +346,54 @@ void Protocol::ReceiveFeedback(Station& station, const Job& job, double now)
             box.repairing = true;
             box.pending = std::move(missing);
             box.cursor = 0;
-            Fill(station, box, now);
+            QueueBlocks(station, box, now);
             if (std::isfinite(box.retry)) box.retry = now + timeout;
         }
 }
 
 void Protocol::ReceiveData(Station& station, const Job& job, double now)
 {
-    const auto& request = job.request;
     for (auto& assembly : station.inbox)
-        if (assembly.version == job.version && assembly.request.id == request.id)
+    {
+        if (assembly.version != job.version || assembly.request.id != job.request.id) { continue; }
+        if (job.kind == Kind::Manifest)
         {
-            if (job.kind == Kind::Manifest)
-            {
-                Complete(station, assembly, now);
-                return;
-            }
-            if (job.kind != Kind::Block || assembly.done || job.index >= assembly.received.GetLength() ||
-                assembly.received.Get(job.index))
-                return;
-            auto begin = job.index * BlockSize;
-            if (job.bytes.size() != std::min(BlockSize, assembly.bytes.size() - begin)) return;
-            assembly.bytes.replace(begin, job.bytes.size(), job.bytes);
-            assembly.received.Get(job.index) = true;
-            if (++assembly.count == assembly.received.GetLength()) Complete(station, assembly, now);
+            Complete(station, assembly, now);
             return;
         }
-    if (job.kind != Kind::Manifest) return;
+        if (assembly.done || job.index >= assembly.received.GetLength() || assembly.received.Get(job.index))
+        {
+            return;
+        }
+        auto begin = job.index * BlockSize;
+        if (job.bytes.size() != std::min(BlockSize, assembly.bytes.size() - begin)) { return; }
+        assembly.bytes.replace(begin, job.bytes.size(), job.bytes);
+        assembly.received.Get(job.index) = true;
+        assembly.accepted += job.bytes.size();
+        ++assembly.count;
+        if (assembly.count == assembly.received.GetLength()) { Complete(station, assembly, now); }
+        return;
+    }
+    if (job.kind == Kind::Manifest) { ReceiveManifest(station, job, now); }
+}
+
+void Protocol::ReceiveManifest(Station& station, const Job& job, double now)
+{
     std::istringstream in(job.bytes);
     std::size_t size, count, block;
     Assembly assembly;
     if (!(in >> size >> count >> block >> assembly.hash) || count != Blocks(size) || block != BlockSize) return;
     const auto header = FrameHeaderSize + FrameChecksumSize +
                         sizeof(std::uint32_t) * (job.visited.GetLength() ? job.visited.GetLength() - 1 : 0);
-    if (size > station.Free() || header > station.Free() - size)
+    auto free = station.Free();
+    if (size > free || header > free - size)
     {
         station.decision = "Недостаточно памяти для сборки файла и заголовка";
         return;
     }
     if (in.get() != ' ') return;
     assembly.name.assign(job.bytes, std::size_t(in.tellg()), std::string::npos);
-    assembly.request = request;
+    assembly.request = job.request;
     assembly.version = job.version;
     assembly.bytes.resize(size);
     for (std::size_t i = 0; i < count; ++i)
@@ -385,8 +404,11 @@ void Protocol::ReceiveData(Station& station, const Job& job, double now)
 
 void Protocol::Maintain(Network& network, double now)
 {
-    for (auto& result : results)
-        if (result.request.expires <= now && !std::isfinite(result.delivered)) result.expired = true;
+    while (!expirations.IsEmpty() && expirations.Top().first <= now)
+    {
+        auto& result = Lookup(expirations.Pop().second);
+        result.expired = !std::isfinite(result.delivered);
+    }
     for (auto& station : network.stations)
     {
         for (std::size_t i = station.queue.GetLength(); i > 0; --i)
@@ -403,17 +425,16 @@ void Protocol::Maintain(Network& network, double now)
                 station.sent.RemoveAt(i - 1);
                 continue;
             }
-            Fill(station, box, now);
-            if (box.retry <= now) Manifest(station, box, now);
+            // Keep a timed-out manifest behind the original blocks, even with a bounded queue.
+            if (box.manifestSent && !QueueBlocks(station, box, now)) { continue; }
+            if (box.retry <= now) { Manifest(station, box, now); }
         }
     }
 }
 
 double Protocol::Next(const Network& network, double now) const
 {
-    double next = INFINITY;
-    for (auto& request : results)
-        if (request.request.expires > now) next = std::min(next, request.request.expires);
+    double next = expirations.IsEmpty() ? INFINITY : expirations.Top().first;
     for (auto& station : network.stations)
     {
         for (auto& job : station.queue)

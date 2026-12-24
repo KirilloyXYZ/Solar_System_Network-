@@ -8,9 +8,9 @@ inline void TestSimulation()
     auto create=[&]{
         auto sim=std::make_unique<Simulator>(cfg,false);
         sim->EditNetwork().SetForecast(3600);
-        sim->EditNetwork().Add("A",{3,0,0,1000});
-        sim->EditNetwork().Add("B",{3,2,0,1000});
-        sim->EditNetwork().Add("C",{3,4,0,1000});
+        sim->EditNetwork().Add("A", {3, 0, 1000});
+        sim->EditNetwork().Add("B", {3, 2, 1000});
+        sim->EditNetwork().Add("C", {3, 4, 1000});
         return sim;
     };
     auto sim=create();

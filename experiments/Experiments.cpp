@@ -28,16 +28,16 @@ void Experiment::Begin()
     config.policy=variants.Get(variant).policy;
     bool baseline=trial==TrialScenario::EarthMars;
     run=std::make_unique<Simulator>(config,baseline);
-    limit=std::min(baseline ? Day : 900.,run->Net().Environment().Limit());
+    limit = baseline ? Day : 900.;
     if (!baseline)
     {
         auto& net=run->EditNetwork();
         net.SetForecast(limit);
         // Two disjoint two-hop paths. Relay 3 is closer to the direct line.
-        net.Add("Центр",{3,0,0,2000},false);
-        net.Add("Исполнитель",{3,4,0,2000},false);
-        net.Add("Ближний узел",{3,2,0,2000},false);
-        net.Add("Дальний узел",{3,2,14,2000},false);
+        net.Add("Центр", {3, 0, 2000}, false);
+        net.Add("Исполнитель", {3, 4, 2000}, false);
+        net.Add("Ближний узел", {3, 2, 2000}, false);
+        net.Add("Дальний узел", {3, 16, 2000}, false);
         for (const auto& station:net.Stations())
         {
             StationSettings settings=station.settings;
@@ -80,7 +80,7 @@ void Experiment::Begin()
         Request r;
         r.client=1;
         r.worker=2;
-        r.target=3;
+        r.target = run->Net().Get(r.worker).site.body;
         r.priority=i;
         r.science=i%3==1 ? Kind::Camera : Kind::Telemetry;
         r.expires=limit;
@@ -99,7 +99,7 @@ void Experiment::Collect()
     auto& p=run->Transport();
     auto& m=p.metrics;
     Measurement row;
-    row.date=scenario.date;
+    row.startDay = scenario.startDay;
     row.strategy=run->GetPolicy().strategy;
     row.firstOnly=run->GetPolicy().firstOnly;
     row.scenario=int(trial);

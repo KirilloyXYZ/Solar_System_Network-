@@ -22,11 +22,13 @@ inline void TestProtocol()
     p.Maintain(*n,4);
     for(int i:{0,2,2,1}) p.Receive(x,y.queue.Get(i),6);
     Check(x.Find(r.file) && x.Find(r.file)->bytes==bytes && x.files.GetLength()==1,"Reassembly");
+    Check(x.inbox.Get(0).accepted == bytes.size() && !std::isfinite(p.Lookup(r.id).confirmed),
+          "Duplicate blocks and delivery without ACK");
     x.queue.Clear(); y.queue.Clear(); p.Maintain(*n,15000);
     p.OnStarted(y,y.queue.Get(0),15000);
     p.Receive(x,y.queue.Get(0),15100);
     p.Receive(y,x.queue.Get(0),15200);
-    Check(y.sent.Get(0).confirmed && p.metrics.retries==1,"Lost ACK");
+    Check(y.sent.Get(0).confirmed && p.Lookup(r.id).confirmed == 15200 && p.metrics.retries == 1, "Lost ACK");
 
     auto encoded=command;
     encoded.visited.Append(17);

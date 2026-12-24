@@ -7,6 +7,7 @@
 #include "ProtocolTests.hpp"
 #include "SimulationTests.hpp"
 #include "ScenarioTests.hpp"
+#include "ShowcaseTests.hpp"
 
 int main()
 {
@@ -21,6 +22,8 @@ int main()
         TestProtocol();
         TestSimulation();
         TestScenarios();
+        TestDiagnostics();
+        TestShowcase();
         std::cout << "All tests passed\n";
     }
     catch (const std::exception& e)

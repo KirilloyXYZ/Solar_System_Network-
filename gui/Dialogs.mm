@@ -1,17 +1,5 @@
 #include "GuiApp.hpp"
 #import <Cocoa/Cocoa.h>
-#include <mach-o/dyld.h>
-
-std::filesystem::path KernelFolder()
-{
-    NSString* path=[[NSBundle mainBundle] pathForResource:@"kernels" ofType:nil];
-    if (path) return path.fileSystemRepresentation;
-    std::uint32_t size=0;
-    _NSGetExecutablePath(nullptr,&size);
-    std::string executable(size,'\0');
-    if (_NSGetExecutablePath(executable.data(),&size)) throw std::runtime_error("Не найден исполняемый файл");
-    return std::filesystem::canonical(executable.c_str()).parent_path().parent_path()/"data"/"kernels";
-}
 
 std::optional<std::filesystem::path> ImportPath()
 {
@@ -30,4 +18,43 @@ std::optional<std::filesystem::path> ExportPath(const std::string& name)
     panel.nameFieldStringValue=[NSString stringWithUTF8String:name.c_str()];
     if ([panel runModal]!=NSModalResponseOK || !panel.URL.fileSystemRepresentation) return {};
     return std::filesystem::path(panel.URL.fileSystemRepresentation);
+}
+
+#import <Metal/Metal.h>
+#include "../network/Science.hpp"
+
+ImTextureID CameraTexture(const solar::File* file)
+{
+    using namespace solar;
+    static id<MTLTexture> texture;
+    static std::string hash;
+    if (!file || !CameraImage(file->bytes))
+    {
+        texture = nil;
+        hash.clear();
+        return 0;
+    }
+    if (!texture || hash != file->hash)
+    {
+        auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                       width:CameraWidth
+                                                                      height:CameraHeight
+                                                                   mipmapped:NO];
+        texture = [MTLCreateSystemDefaultDevice() newTextureWithDescriptor:desc];
+        if (!texture) return 0;
+        unsigned char rgba[CameraHeight * CameraWidth][4];
+        auto rgb = file->bytes.data() + CameraHeader.size();
+        for (auto& pixel : rgba)
+        {
+            memcpy(pixel, rgb, 3);
+            pixel[3] = 255;
+            rgb += 3;
+        }
+        [texture replaceRegion:MTLRegionMake2D(0, 0, CameraWidth, CameraHeight)
+                   mipmapLevel:0
+                     withBytes:rgba
+                   bytesPerRow:CameraWidth * 4];
+        hash = file->hash;
+    }
+    return (ImTextureID)(uintptr_t)(__bridge void*)texture;
 }

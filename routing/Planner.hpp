@@ -7,7 +7,6 @@ namespace solar
 {
 struct StationSummary
 {
-    const std::string& name;
     Site site;
     bool relay;
     double gain, noiseK;
@@ -21,23 +20,26 @@ class PlanningContext
     const Graph& graph;
     const World& world;
     const std::array<Source, 4>& sources;
-    const ArraySequence<Episode>& events;
     const double horizon;
     const bool automatic;
     PlanningContext(const Network& n)
-        : network(n), graph(n.Topology()), world(n.Environment()), sources(n.Sources()), events(n.Events()),
+        : network(n), graph(n.Topology()), world(n.Environment()), sources(n.Sources()),
           horizon(n.Horizon()), automatic(n.AutomaticEvents())
     {
     }
     StationSummary Get(Address id) const
     {
         const auto& s = network.Get(id);
-        return {s.name, s.site, s.settings.relay, s.settings.gain, s.settings.noiseK};
+        return {s.site, s.settings.relay, s.settings.gain, s.settings.noiseK};
     }
     const Mode& GetMode(int id) const { return network.GetMode(id); }
     bool Affects(const Source& s, Address a, double t, int mode = -1) const
     {
         return network.Affects(s, a, t, mode);
+    }
+    double Loss(const Hop& hop, double time, const Ray& ray) const
+    {
+        return RadioModel::Loss(network, hop.from, hop.to, hop.mode, time, ray);
     }
     bool CanReceive(Address a, Address b, int mode, Interval rx) const
     {

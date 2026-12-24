@@ -18,10 +18,23 @@ double PowerModel::Charge(const Network& net, Address id, double energy, double 
 {
     auto& station = net.Get(id);
     if (ok) *ok = station.settings.base + load <= station.settings.peak;
+    // At capacity the independent supply alone may cover the entire idle interval.
+    if (!ok && load == 0 && energy == station.settings.capacity &&
+        station.settings.independent >= station.settings.base)
+    {
+        bool outage = false;
+        for (const auto& event : net.EventsFrom(start))
+            if (event.source.kind == Hazard::Power && event.start < end &&
+                event.start + event.source.duration > start)
+                outage = true;
+        if (!outage && net.Environment().Exists(station.site.body, start) &&
+            net.Environment().Exists(station.site.body, end))
+            return energy;
+    }
     for (double t = start; t < end;)
     {
         double next = std::min(t + PowerStep, end);
-        for (auto& e : net.Events())
+        for (auto& e : net.EventsFrom(start))
             if (e.source.kind == Hazard::Power)
                 for (double edge : {e.start, e.start + e.source.duration})
                     if (edge > t) next = std::min(next, edge);

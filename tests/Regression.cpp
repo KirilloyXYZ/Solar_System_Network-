@@ -20,9 +20,9 @@ std::unique_ptr<Simulator> TestNet(unsigned seed)
     cfg.rate=0;
     auto sim=std::make_unique<Simulator>(cfg,false);
     sim->EditNetwork().SetForecast(1800);
-    sim->EditNetwork().Add("A",{3,0,0,1000});
-    sim->EditNetwork().Add("B",{3,1,0,1000});
-    sim->EditNetwork().Add("C",{3,2,0,1000});
+    sim->EditNetwork().Add("A", {3, 0, 1000});
+    sim->EditNetwork().Add("B", {3, 1, 1000});
+    sim->EditNetwork().Add("C", {3, 2, 1000});
     sim->EditNetwork().Refresh(0);
     return sim;
 }
@@ -120,7 +120,6 @@ int main()
 {
     try
     {
-        solar::LoadKernels("data/kernels");
         CheckIdentity();
         CheckRepeatability();
         CheckIntegrity();

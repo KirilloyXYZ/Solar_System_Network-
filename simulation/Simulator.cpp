@@ -1,9 +1,10 @@
 #include "Simulator.hpp"
 #include "StationController.hpp"
+#include <cstdio>
 
 namespace solar
 {
-Simulator::Simulator(const Config& config, bool demo) : executor(config.errors), net(config.date)
+Simulator::Simulator(const Config& config, bool demo) : executor(config.errors), net(config.startDay)
 {
     SetPolicy(config.policy);
     for (unsigned i = 0; i < generators.size(); ++i)
@@ -13,17 +14,14 @@ Simulator::Simulator(const Config& config, bool demo) : executor(config.errors),
     }
     RatesChanged();
     if (!demo) return;
-    auto earth = net.Add("Земля · Центр", {3, 10, 35, 0});
-    net.Add("Марс · Арес", {4, 54, 14, 0});
+    auto earth = net.Add("Земля · Центр", {3, 165});
+    net.Add("Марс · Арес", {4, 10});
     if (config.relay)
     {
         for (int body : {3, 4})
         {
-            auto state = net.world.At(body, 0);
-            double radius = body == 3 ? 42164 : 20428;
-            state.p.z += radius;
-            state.v.x += sqrt(Bodies[body].mu / radius);
-            int ship = net.world.Launch(body == 3 ? "Орбита Земли" : "Орбита Марса", state, .01, 0, false);
+            int ship = body == 3 ? net.AddOrbiter("Орбита Земли", {3, 42164, 155})
+                                 : net.AddOrbiter("Орбита Марса", {4, 20428, 25});
             auto& station = net.MutableStation(net.Add(body == 3 ? "Релей-1" : "Релей-2", {ship}));
             station.settings.science = false;
         }
@@ -36,14 +34,14 @@ Simulator::Simulator(const Config& config, bool demo) : executor(config.errors),
     net.sources[1].target = 2;
     net.sources[2].target = earth;
     net.sources[3].target = 2;
-    net.Refresh(now);
+    net.Current();
     Log("Сеть готова");
 }
 
-void Simulator::Log(std::string text)
+void Simulator::Log(std::string text, EventType type, Address from, Address to, Id task)
 {
     if (log.GetLength() >= 180) log.RemoveAt(0);
-    log.Append({now, std::move(text)});
+    log.Append({now, std::move(text), type, from, to, task});
 }
 
 void Simulator::Schedule(int k)
@@ -91,16 +89,25 @@ void Simulator::SetPolicy(Policy next)
 void Simulator::Trigger(Source source)
 {
     if (!ValidSource(net, source)) throw std::invalid_argument("Параметры воздействия");
+    Observe();
     net.AddEpisode({episode++, source, now});
     static const char* names[] = {"Солнечная буря", "Радиопомеха", "Отказ терминала", "Сбой питания"};
-    Log(names[int(source.kind)]);
+    char seconds[32];
+    std::snprintf(seconds, sizeof(seconds), "%.6g", source.duration);
+    std::string band;
+    if (source.kind == Hazard::Noise && source.band >= 0) band = " · " + net.GetMode(source.band).name;
+    Log(std::string(names[int(source.kind)]) + " · " + (source.target ? Label(source.target) : "вся сеть") +
+            band + " · " + seconds + " с",
+        EventType::Warning, source.target);
+    Observe();
 }
 
 Id Simulator::Submit(Request request)
 {
     if (!request.expires) request.expires = now + 2 * Day;
     auto id = protocol.Submit(net, request, now);
-    Log("Задание №" + std::to_string(id) + " · " + KindName(request.science));
+    Log("Задание №" + std::to_string(id) + " · " + KindName(request.science), EventType::Info, request.client,
+        request.worker, id);
     return id;
 }
 
@@ -115,7 +122,10 @@ Id Simulator::SendFile(Address from, Address to, Id file, double lifetime, int p
     request.priority = priority;
     request.expires = now + lifetime;
     request.deadline = deadline;
-    return protocol.Submit(net, request, now, true);
+    auto id = protocol.Submit(net, request, now, true);
+    Log("Передача файла №" + std::to_string(id) + " · " + Label(from) + " > " + Label(to), EventType::Info,
+        from, to, id);
+    return id;
 }
 
 void Simulator::Automatic()
@@ -141,11 +151,11 @@ void Simulator::Automatic()
             Request request;
             request.client = config.reportTo;
             request.worker = station.id;
-            request.target = config.watch;
             request.science = kind;
             request.expires = now + Day;
             auto id = protocol.Submit(net, request, now, true);
-            Log(station.name + " · автономное задание №" + std::to_string(id));
+            Log(station.name + " · автономное задание №" + std::to_string(id), EventType::Info, station.id,
+                config.reportTo, id);
         };
         bool telemetry = periodic;
         if (sample)
@@ -169,6 +179,42 @@ void Simulator::Automatic()
     if (sample) nextCheck = now + observationInterval;
 }
 
+bool Simulator::ApplyDecision(Station& station, Job& job, StationAction& action)
+{
+    auto& result = protocol.Lookup(job.request.id);
+    if (job.Local())
+    {
+        station.last = {};
+        station.decision = KindName(job.kind);
+        result.plan = {};
+        result.reason.clear();
+        return true;
+    }
+
+    bool sameFailure = station.last.selected < 0 && station.decision == action.choice.reason;
+    station.last = std::move(action.choice);
+    const auto& choice = station.last;
+    station.decision = choice.reason;
+    result.reason = choice.reason;
+    job.wake = action.wake;
+    if (choice.truncated) { ++protocol.metrics.limited; }
+    if (choice.selected >= 0)
+    {
+        result.plan = choice.alternatives.Get(choice.selected);
+        return job.wake <= now;
+    }
+
+    result.plan = {};
+    if (choice.status == PlanningStatus::NoRoute) { ++protocol.metrics.unreachable; }
+    ++protocol.metrics.refused;
+    if (!sameFailure)
+    {
+        Log(station.name + " · " + station.decision, EventType::Warning, station.id,
+            job.destination, job.request.id);
+    }
+    return false;
+}
+
 bool Simulator::Start(Station& station)
 {
     auto& queue = station.queue;
@@ -184,25 +230,8 @@ bool Simulator::Start(Station& station)
         auto action = StationController::Select(station, context, now, policy);
         if (!action) return false;
         auto& job = queue.Get(action->index);
-        if (!job.Local())
-        {
-            station.last = std::move(action->choice);
-            station.decision = station.last.reason;
-            if (station.last.truncated) ++protocol.metrics.limited;
-            if (station.last.selected < 0)
-            {
-                if (station.last.status == PlanningStatus::NoRoute) ++protocol.metrics.unreachable;
-                ++protocol.metrics.refused;
-                Log(station.name + " · " + station.decision);
-            }
-            if (action->wake > now || station.last.selected < 0)
-            {
-                job.wake = action->wake;
-                continue;
-            }
-        }
-        else
-            station.decision = KindName(job.kind);
+        if (!ApplyDecision(station, job, *action)) { continue; }
+
         Attempt attempt;
         attempt.actor = station.id;
         attempt.start = now;
@@ -213,7 +242,7 @@ bool Simulator::Start(Station& station)
             job.wake = StationController::RetryAt(context, now);
             station.decision = reason;
             ++protocol.metrics.refused;
-            Log(station.name + " · " + reason);
+            Log(station.name + " · " + reason, EventType::Warning, station.id, job.destination, job.request.id);
             continue;
         }
         if (attempt.finish > job.request.expires)
@@ -225,11 +254,8 @@ bool Simulator::Start(Station& station)
         attempt.job = std::move(job);
         queue.RemoveAt(action->index);
         executor.Start(station, receiver, std::move(attempt));
-        const auto& started = Active()->job;
-        protocol.OnStarted(station, started, now);
-        if (!started.Local()) ++protocol.metrics.frames;
-        protocol.metrics.wait += now - started.since;
-        Log(station.name + " · " + KindName(started.kind) + " №" + std::to_string(started.request.id));
+        bool retry = protocol.OnStarted(station, Active()->job, now);
+        LogStart(station, *Active(), retry);
         return true;
     }
     return false;
@@ -240,9 +266,11 @@ void Simulator::Finish()
     auto& station = net.MutableStation(Active()->actor);
     Attempt attempt = executor.Finish(station, net.MutableStation(Active()->reservedFor));
     auto& job = attempt.job;
-    if (job.Local())
+    const auto& result = protocol.Lookup(job.request.id);
+    bool delivered = std::isfinite(result.delivered);
+    if (!attempt.broken && job.Local())
     {
-        if (!attempt.broken) protocol.Execute(net, station, job.request, now);
+        protocol.Execute(net, station, job.request, now);
     }
     else if (!attempt.broken)
     {
@@ -260,43 +288,42 @@ void Simulator::Finish()
     }
     if (attempt.broken)
     {
-        ++protocol.metrics.errors;
-        if (job.Local() || job.kind == Kind::Command)
-        {
-            job.since = now;
-            job.wake = now + StationController::FailureDelay;
-            job.repeated = true;
-            station.queue.Append(job);
-        }
+        protocol.OnFailure(station, job, attempt.hop.to, attempt.reason, now);
     }
-    Log(attempt.broken ? attempt.reason : job.Local() ? "Прибор завершил работу" : "Кадр проверен");
-    attempt.frame.clear();
-    attempt.job.bytes.clear();
+    LogFinish(station, attempt, !delivered && std::isfinite(result.delivered));
+
+    // Keep the timing and counters without retaining the payload buffers.
+    std::string().swap(attempt.frame);
+    std::string().swap(job.bytes);
     if (history.GetLength() >= 128) history.RemoveAt(0);
     history.Append(std::move(attempt));
 }
 
 void Simulator::Step()
 {
-    StepUntil(net.Environment().Limit());
+    Advance(*PrepareStep(INFINITY));
 }
 
-void Simulator::StepUntil(double limit)
+// A null result yields to the interface between profiles, before servicing any queue.
+std::optional<double> Simulator::PrepareStep(double limit, Clock::time_point deadline)
 {
-    if (now >= limit) return;
     const auto& active = Active();
     Automatic();
     if (!active)
     {
+        bool work = false;
+        for (const auto& station : net.Stations())
+            if (station.queue.GetLength() || station.sent.GetLength()) work = true;
+        if (!net.PrepareForecast(work, deadline)) return {};
         protocol.Maintain(net, now);
-        net.Refresh(now);
+        Observe();
         auto count = net.stations.GetLength();
         for (std::size_t i = 0; i < count; ++i)
         {
             cursor %= count;
             auto& station = net.stations.Get(cursor);
             cursor = (cursor + 1) % count;
-            if (Start(station)) return;
+            if (Start(station)) return now;
         }
     }
     double next = std::min(limit, *std::min_element(nextEvent.begin(), nextEvent.end()));
@@ -307,11 +334,13 @@ void Simulator::StepUntil(double limit)
         for (double edge : {hop.tx.end, hop.rx.begin, hop.rx.end})
             if (edge > now) next = std::min(next, edge);
         if (!active->job.Local() && (now < hop.tx.end || (now >= hop.rx.begin && now < hop.rx.end)))
-            next = net.NextProbe(hop.from, hop.to, now, next);
+            next =
+                net.NextProbe(hop.from, hop.to, now, next, now < hop.tx.end ? Phase::Transmit : Phase::Receive);
     }
     else
     {
-        next = std::min({next, net.NextChange(now), protocol.Next(net, now), now + 1800});
+        next = std::min(
+            {next, net.NextPreparedChange(now), protocol.Next(net, now), now + ContactForecast::IdleStep});
     }
     // Timers also fire while a frame or a local operation is in progress.
     for (const auto& station : net.Stations())
@@ -319,9 +348,16 @@ void Simulator::StepUntil(double limit)
         if (station.settings.observe || station.settings.threshold > 0) next = std::min(next, nextCheck);
         next = std::min(next, station.state.next);
     }
-    for (auto& e : net.events)
+    for (const auto& e : net.EventsFrom(now))
         if (e.start + e.source.duration > now) next = std::min(next, e.start + e.source.duration);
     if (next <= now) throw std::logic_error("Время не продвигается");
+    return next;
+}
+
+void Simulator::Advance(double next)
+{
+    if (next == now) return; // A new operation has just started.
+    const auto& active = Active();
     for (auto& station : net.stations)
         executor.AdvancePower(net, station, protocol.metrics, now, next);
     executor.AdvanceSignal(net, protocol.metrics, now, next, Phase::Transmit);
@@ -329,6 +365,7 @@ void Simulator::StepUntil(double limit)
     now = next;
     net.SetTime(now);
     if (active && now >= active->finish) Finish();
+    Observe();
     for (int i = 0; i < 4; ++i)
         if (now >= nextEvent[i])
         {
@@ -340,11 +377,56 @@ void Simulator::StepUntil(double limit)
 
 void Simulator::RunUntil(double time, int maxSteps)
 {
-    double limit = std::min(time, net.Environment().Limit());
-    while (now < limit)
+    if (!std::isfinite(time)) throw std::invalid_argument("Укажите конечное время");
+    while (now < time)
     {
-        if (maxSteps-- <= 0) throw std::runtime_error("Исчерпан лимит шагов симуляции");
-        StepUntil(limit);
+        if (maxSteps == 0) throw std::runtime_error("Исчерпан лимит шагов симуляции");
+        if (maxSteps > 0) --maxSteps;
+        Advance(*PrepareStep(time));
     }
+}
+
+bool Playback::Tick(Simulator& sim, double target, std::chrono::steady_clock::time_point deadline,
+                    bool pauseOnSend, Id follow)
+{
+    while (shown < target)
+    {
+        bool idle = !sim.Active();
+        if (!Step(sim, deadline, target)) break;
+        if (idle && sim.Active() && sim.Active()->job.Local() && follow == sim.Active()->job.request.id) break;
+        if (idle && sim.Active() && !sim.Active()->job.Local() &&
+            (pauseOnSend || follow == sim.Active()->job.request.id))
+            return true;
+        if (follow && !idle && !sim.Active() &&
+            sim.History().Get(sim.History().GetLength() - 1).job.request.id == follow)
+            break;
+        if (std::chrono::steady_clock::now() >= deadline) break;
+    }
+    return false;
+}
+
+bool Playback::Step(Simulator& sim, std::chrono::steady_clock::time_point deadline, double target)
+{
+    if (due <= sim.Now())
+    {
+        auto next = sim.PrepareStep(INFINITY, deadline);
+        if (!next) return false;
+        due = *next;
+    }
+    if (due > target)
+    {
+        shown = target;
+        return true;
+    }
+    sim.Advance(due);
+    shown = sim.Now();
+    return true;
+}
+
+void Playback::Sync(Simulator& sim)
+{
+    // A manual edit takes effect at the time the user sees.
+    if (shown > sim.Now()) sim.Advance(shown);
+    due = shown = sim.Now();
 }
 } // namespace solar

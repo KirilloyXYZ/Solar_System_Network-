@@ -34,12 +34,23 @@ const Station& Network::Get(Address address) const
     return stations.Get(*i);
 }
 
-static void ValidateMode(const Mode& m)
+static void ValidateMode(Mode& m)
 {
     if (!(m.rate > 0 && m.frequency > 0 && m.bandwidth > 0 && m.watts > 0 && m.transmit >= m.watts &&
           m.receive >= 0 && m.maxBer >= 0 && m.maxBer <= 1) ||
         !std::isfinite(m.rate + m.frequency + m.bandwidth + m.watts + m.transmit + m.receive) || m.name.empty())
         throw std::invalid_argument("Некорректный радиорежим");
+    // Invert BER only when a mode changes. This value is for diagnostics, never routing.
+    double lo = 0, hi = 800;
+    for (int i = 0; i < 60; ++i)
+    {
+        double mid = (lo + hi) / 2;
+        if (.5 * std::erfc(std::sqrt(mid)) > m.maxBer)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    m.berThreshold = m.maxBer == 0 ? NAN : m.maxBer >= .5 ? 0 : hi * m.rate;
 }
 
 int Network::AddMode(Mode mode)
@@ -79,17 +90,30 @@ void Network::ConfigureStation(Address id, StationSettings settings, std::option
     if (settings.watch != station.settings.watch || settings.observe != station.settings.observe)
         station.state.visible = false;
     if (settings.threshold != station.settings.threshold) station.state.low = false;
+    const auto& old = station.settings;
+    if (old.enabled != settings.enabled || old.gain != settings.gain || old.noiseK != settings.noiseK ||
+        old.bands.GetLength() != settings.bands.GetLength() ||
+        !std::equal(old.bands.begin(), old.bands.end(), settings.bands.begin()))
+    {
+        // The graph owns the profiles. Reset only links using this terminal.
+        for (std::size_t i = 0; i < graph.GetVertexCount(); ++i)
+            for (std::size_t j = 0; j < graph.GetOutgoingCount(i); ++j)
+            {
+                auto arc = graph.GetOutgoing(i, j);
+                if (graph.GetVertexKey(i) == id || graph.GetVertexKey(arc.to) == id)
+                    graph.UpdateOutgoing(i, j, arc.active, Channel{arc.Data().enabled, {}});
+            }
+    }
     station.state.charge = energy;
     station.settings = std::move(settings);
-    Invalidate();
+    Changed();
 }
 
 Address Network::Add(std::string name, Site site, bool connect)
 {
     RequireIdle();
     if (site.body < 1 || site.body >= world.Count() || name.empty() || site.height < 0 ||
-        !std::isfinite(site.height + std::abs(site.longitude) + std::abs(site.latitude)) ||
-        std::abs(site.latitude) > 90)
+        !std::isfinite(site.height + std::abs(site.longitude)))
         throw std::invalid_argument("Проверьте размещение станции");
     if (nextAddress == std::numeric_limits<Address>::max()) throw std::length_error("Station address overflow");
     Station station;
@@ -117,7 +141,10 @@ Address Network::Add(std::string name, Site site, bool connect)
         stations.RemoveAt(stations.GetLength() - 1);
         throw;
     }
-    Invalidate();
+    // A previously configured region can start using its centre when it is added.
+    for (const auto& event : events)
+        if (event.source.target == id && event.source.radius > 0) forecast.Invalidate();
+    Changed();
     ++nextAddress;
     return id;
 }
@@ -132,7 +159,10 @@ void Network::Remove(Address address)
     auto last = stations.GetLength() - 1;
     if (*index != last) std::swap(stations.Get(*index), stations.Get(last));
     stations.RemoveAt(last);
-    Invalidate();
+    // A regional event can use the removed station as its moving centre.
+    for (const auto& event : events)
+        if (event.source.target == address && event.source.radius > 0) forecast.Invalidate();
+    Changed();
 }
 
 void Network::Connect(Address address, Address peer, bool enable)
@@ -142,7 +172,7 @@ void Network::Connect(Address address, Address peer, bool enable)
         graph.SetArcData(address, peer, {enable, {}});
     else
         graph.AddArc(address, peer, {enable, {}});
-    Invalidate();
+    Changed();
 }
 
 bool Network::Affects(const Source& source, Address address, double t, int mode) const
@@ -154,27 +184,85 @@ bool Network::Affects(const Source& source, Address address, double t, int mode)
            source.radius;
 }
 
+// Episodes are appended in simulation order. Keep the full history for playback,
+// but skip the prefix that cannot affect a query, including delayed storm waves.
+Network::EventRange Network::EventsFrom(double time, const Ray* ray) const
+{
+    if (!events.GetLength()) { return {}; }
+    if (ray && HasStorm())
+    {
+        double delay = std::max(StormDelay(ray->source, ray->destination, false),
+                                StormDelay(ray->source, ray->destination, true));
+        if (time - delay <= lastStormEnd) { time -= delay; }
+    }
+    auto first = std::lower_bound(events.begin(), events.end(), time - longestEvent,
+                                  [](const Episode& event, double start) { return event.start < start; });
+    return {first, events.end()};
+}
+
 bool Network::Failed(Address address, double t, Hazard kind) const
 {
-    for (auto& e : events)
+    for (const auto& e : EventsFrom(t))
         if (e.source.kind == kind && t >= e.start && t < e.start + e.source.duration && e.source.strength > 0 &&
             Affects(e.source, address, t))
             return true;
     return false;
 }
 
-bool Network::Online(Address address, double t) const
+Terminal Network::Status(Address address, double t) const
 {
-    auto& station = Get(address);
-    return station.settings.enabled && world.Exists(station.site.body, t) &&
-           !Failed(address, t, Hazard::Terminal) && !Failed(address, t, Hazard::Power);
+    const auto& station = Get(address);
+    if (!station.settings.enabled) return Terminal::Disabled;
+    if (!world.Exists(station.site.body, t)) return Terminal::Missing;
+    if (Failed(address, t, Hazard::Terminal)) return Terminal::Failed;
+    if (Failed(address, t, Hazard::Power)) return Terminal::Power;
+    return Terminal::Ready;
+}
+
+const DirectionReport& Network::Describe(Address from, Address to) const
+{
+    // Cache both directions of the inspected pair until the next model update.
+    Current();
+    auto& result = inspected[from > to];
+    if (result.from == from && result.to == to) return result;
+    DirectionReport report;
+    report.from = from;
+    report.to = to;
+    if (graph.ContainsArc(from, to))
+    {
+        report.arc = graph.GetArcData(from, to).enabled ? ArcState::Enabled : ArcState::Disabled;
+        report.active = graph.IsArcActive(from, to);
+    }
+    report.delay = world.Signal(Get(from).site, Get(to).site, currentTime).Delay();
+    report.distance = report.delay * C;
+    for (int i = 0; i < ModeCount(); ++i)
+    {
+        RadioReport mode;
+        mode.radio = RadioModel::Link(*this, from, to, i, currentTime, Phase::Contact, &mode);
+        if (mode.evaluated && std::isfinite(GetMode(i).berThreshold))
+        {
+            double required = GetMode(i).berThreshold * 1.380649e-23 * Get(to).settings.noiseK;
+            mode.marginDb = 10 * std::log10(mode.signal / std::max(required, mode.minimumPower));
+        }
+        if (mode.radio.usable && (report.best < 0 || !std::isfinite(report.modes.Get(report.best).marginDb) ||
+                                  mode.marginDb > report.modes.Get(report.best).marginDb))
+            report.best = i;
+        report.modes.Append(mode);
+    }
+    result = std::move(report);
+    return result;
 }
 
 double Network::NextChange(double t) const
 {
-    double result = world.Limit();
     Topology();
-    for (auto& e : events)
+    return NextPreparedChange(t);
+}
+
+double Network::NextPreparedChange(double t) const
+{
+    double result = INFINITY;
+    for (const auto& e : EventsFrom(t))
         if (e.start + e.source.duration > t) result = std::min(result, e.start + e.source.duration);
     for (std::size_t i = 0; i < graph.GetVertexCount(); ++i)
         graph.ForEachOutgoing(

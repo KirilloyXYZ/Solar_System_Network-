@@ -15,6 +15,52 @@ double UnionDuration(ArraySequence<Interval> intervals)
     return length;
 }
 
+static void AddExposure(const PlanningContext& context, const Source& source, const Hop& hop,
+                        Address site, double now, ArraySequence<Interval>& danger)
+{
+    Interval action = site == hop.from ? hop.tx : hop.rx;
+    double t = action.begin;
+    auto add = [&](double lag, double duration)
+    {
+        double begin = std::max(now, action.begin - duration - lag);
+        if (begin < action.end - lag) { danger.Append({begin, action.end - lag}); }
+    };
+    if (source.kind == Hazard::Power || source.kind == Hazard::Terminal)
+    {
+        if (context.Affects(source, site, t)) { add(0, source.duration); }
+        return;
+    }
+    if (!context.Affects(source, hop.from, t, hop.mode) &&
+        !context.Affects(source, hop.to, t, hop.mode))
+    {
+        return;
+    }
+    auto sender = context.Get(hop.from), receiver = context.Get(hop.to);
+    auto ray = context.world.Signal(sender.site, receiver.site, t, site == hop.to);
+    double currentLoss = context.Loss(hop, t, ray);
+    auto breaks = [&](double extra)
+    {
+        double loss = currentLoss + extra * source.strength;
+        auto radio = EvaluateRadio(context.GetMode(hop.mode), sender.gain + receiver.gain,
+                                   receiver.noiseK, (ray.source - ray.destination).Length(), loss);
+        return !radio.usable;
+    };
+    if (source.kind == Hazard::Noise)
+    {
+        if (breaks(RadioModel::NoiseDb)) { add(0, source.duration); }
+        return;
+    }
+    double light = StormDelay(ray.source, ray.destination, false);
+    double plasma = StormDelay(ray.source, ray.destination, true);
+    if (breaks(RadioModel::LightDb)) { add(light, source.duration); }
+    if (breaks(RadioModel::PlasmaDb)) { add(plasma, source.duration); }
+    double overlap = source.duration - std::abs(light - plasma);
+    if (overlap > 0 && breaks(RadioModel::LightDb + RadioModel::PlasmaDb))
+    {
+        add(std::max(light, plasma), overlap);
+    }
+}
+
 double Probability(const PlanningContext& context, const Plan& plan, double now, double bits, bool firstOnly)
 {
     double logP = 0;
@@ -29,42 +75,8 @@ double Probability(const PlanningContext& context, const Plan& plan, double now,
         ArraySequence<Interval> danger;
         for (auto& hop : plan.hops)
         {
-            auto sender = context.Get(hop.from), receiver = context.Get(hop.to);
-            for (Address site : {hop.from, hop.to})
-            {
-                Interval action = site == hop.from ? hop.tx : hop.rx;
-                double t = action.begin;
-                auto add = [&](double lag, double duration)
-                {
-                    double begin = std::max(now, action.begin - duration - lag);
-                    if (begin < action.end - lag) danger.Append({begin, action.end - lag});
-                };
-                if (source.kind == Hazard::Power || source.kind == Hazard::Terminal)
-                {
-                    if (context.Affects(source, site, t)) add(0, source.duration);
-                    continue;
-                }
-                if (!context.Affects(source, hop.from, t, hop.mode) &&
-                    !context.Affects(source, hop.to, t, hop.mode))
-                    continue;
-                Vec a = context.world.Position(sender.site, t), b = context.world.Position(receiver.site, t);
-                auto breaks = [&](double loss)
-                {
-                    return !EvaluateRadio(context.GetMode(hop.mode), sender.gain + receiver.gain,
-                                          receiver.noiseK, (a - b).Length(), loss * source.strength)
-                                .usable;
-                };
-                if (source.kind == Hazard::Noise)
-                {
-                    if (breaks(60)) add(0, source.duration);
-                    continue;
-                }
-                double light = StormDelay(a, b, false), plasma = StormDelay(a, b, true);
-                if (breaks(35)) add(light, source.duration);
-                if (breaks(20)) add(plasma, source.duration);
-                double overlap = source.duration - std::abs(light - plasma);
-                if (overlap > 0 && breaks(55)) add(std::max(light, plasma), overlap);
-            }
+            AddExposure(context, source, hop, hop.from, now, danger);
+            AddExposure(context, source, hop, hop.to, now, danger);
             if (firstOnly) break;
         }
         logP -= source.perDay / Day * UnionDuration(std::move(danger));

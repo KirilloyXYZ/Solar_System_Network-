@@ -21,16 +21,11 @@ bool Executor::Prepare(const Network& net, const Station& station, const Job& jo
         auto instrument = Requirements(job.kind);
         attempt.finish = now + instrument.seconds;
         bool ok = false;
-        if (attempt.finish > net.Environment().Limit())
-            reason = "Конец сценария";
-        else
-        {
-            net.Charge(station.id, station.state.charge, now, attempt.finish, instrument.watts, &ok);
-            if (!ok || station.state.charge <= 0 || (!station.settings.science && job.kind != Kind::Fetch))
-                reason = "Прибор недоступен";
-            else if (job.kind == Kind::Fetch && !station.Find(job.request.file))
-                reason = "Нет версии файла";
-        }
+        net.Charge(station.id, station.state.charge, now, attempt.finish, instrument.watts, &ok);
+        if (!ok || station.state.charge <= 0 || (!station.settings.science && job.kind != Kind::Fetch))
+            reason = "Прибор недоступен";
+        else if (job.kind == Kind::Fetch && !station.Find(job.request.file))
+            reason = "Нет версии файла";
         return reason.empty();
     }
     attempt.finish = attempt.hop.ready;
@@ -95,7 +90,8 @@ void Executor::AdvancePower(const Network& net, Station& station, Metrics& stats
     station.state.charge = net.Charge(station.id, station.state.charge, now, start);
     if (start < end)
     {
-        bool online = net.Online(station.id, (start + end) / 2), ok;
+        auto status = net.Status(station.id, (start + end) / 2);
+        bool online = status == Terminal::Ready, ok;
         double draw = online ? power : 0;
         station.state.charge = net.Charge(station.id, station.state.charge, start, end, draw, &ok);
         stats.joules += draw * (end - start);
@@ -104,7 +100,17 @@ void Executor::AdvancePower(const Network& net, Station& station, Metrics& stats
             active->broken = true;
             if (station.id == active->hop.from) active->txStopped = true;
             if (station.id == active->hop.to) active->rxStopped = true;
-            active->reason = "Срыв операции";
+            if (active->reason.empty())
+            {
+                const char* reason = status == Terminal::Failed  ? "отказ терминала"
+                                     : status == Terminal::Power ? "сбой питания"
+                                     : !online                   ? "станция вне сети"
+                                                                 : "не хватает питания";
+                const char* role = active->job.Local()              ? ""
+                                   : station.id == active->hop.from ? "передатчик · "
+                                                                    : "приёмник · ";
+                active->reason = std::string(role) + reason;
+            }
         }
     }
     station.state.charge = net.Charge(station.id, station.state.charge, end, endTime);
@@ -125,10 +131,7 @@ void Executor::AdvanceSignal(const Network& net, Metrics& stats, double now, dou
     bool& stopped = tx ? attempt.txStopped : attempt.rxStopped;
     if (!link.usable || stopped)
     {
-        if (tx)
-            attempt.reason = "Обрыв излучения";
-        else if (attempt.reason.empty())
-            attempt.reason = "Обрыв приёма";
+        if (attempt.reason.empty()) attempt.reason = tx ? "Обрыв излучения" : "Обрыв приёма";
         stopped = true;
         attempt.broken = true;
         return;

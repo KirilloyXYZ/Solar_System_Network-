@@ -5,6 +5,8 @@
 
 namespace solar
 {
+inline constexpr double FailureDelay = 60;
+
 class Network
 {
     friend class Protocol;
@@ -21,9 +23,12 @@ class Network
     double currentTime = 0;
     mutable bool dirty = true;
     mutable ContactForecast forecast;
+    mutable std::array<DirectionReport, 2> inspected;
     void UpdateTopology() const
     {
         forecast.Update(*this, graph, currentTime);
+        for (auto& direction : inspected)
+            direction.from = 0;
         dirty = false;
     }
     void SetTime(double t)
@@ -38,16 +43,36 @@ class Network
     {
         for (auto& station : stations)
             for (auto& job : station.queue)
-                job.wake = 0;
+            {
+                // Replan waiting routes without shortening recovery after a failed operation.
+                bool recovering = job.repeated && (job.Local() || job.kind == Kind::Command);
+                job.wake = recovering ? job.since + FailureDelay : 0;
+            }
     }
+    void Changed()
+    {
+        forecast.ClearPreview();
+        dirty = true;
+        WakeJobs();
+    }
+    bool PrepareForecast(bool full, ContactForecast::Clock::time_point deadline) const
+    {
+        return forecast.Prepare(*this, graph, currentTime, full, deadline);
+    }
+    double NextPreparedChange(double t) const;
     void AddEpisode(Episode e)
     {
         events.Append(e);
+        longestEvent = std::max(longestEvent, e.source.duration);
+        if (e.source.kind == Hazard::Storm)
+        {
+            lastStormEnd = std::max(lastStormEnd, e.start + e.source.duration);
+        }
         Invalidate();
     }
-    double NextProbe(Address from, Address to, double start, double end) const
+    double NextProbe(Address from, Address to, double start, double end, Phase phase) const
     {
-        return forecast.NextProbe(*this, from, to, start, end);
+        return forecast.NextProbe(*this, from, to, start, end, phase);
     }
     bool automatic = true;
     std::array<Source, 4> sources{{{Hazard::Storm, .2, 1800, 1},
@@ -55,6 +80,7 @@ class Network
                                    {Hazard::Terminal, .1, 600, 1},
                                    {Hazard::Power, .05, 900, 1}}};
     ArraySequence<Episode> events;
+    double longestEvent = 0, lastStormEnd = -INFINITY;
 
     World world;
     mutable Graph graph;
@@ -62,10 +88,23 @@ class Network
 
   public:
     const World& Environment() const { return world; }
-    const Graph& Topology() const
+    // Only current availability is guaranteed here. Routing needs Topology().
+    const Graph& Current() const
     {
         if (dirty) UpdateTopology();
         return graph;
+    }
+    const Graph& Topology() const
+    {
+        Current();
+        PrepareForecast(true, ContactForecast::Clock::time_point::max());
+        return graph;
+    }
+    const Channel&
+    Inspect(Address from, Address to,
+            ContactForecast::Clock::time_point deadline = ContactForecast::Clock::time_point::max()) const
+    {
+        return forecast.Inspect(*this, graph, from, to, currentTime, deadline);
     }
     const ArraySequence<Station>& Stations() const { return stations; }
     void ConfigureStation(Address id, StationSettings settings, std::optional<double> charge = {});
@@ -73,7 +112,14 @@ class Network
     {
         RequireIdle();
         graph.RemoveArc(a, b);
+        Changed();
+    }
+    int AddOrbiter(const std::string& name, Orbit orbit)
+    {
+        RequireIdle();
+        int id = world.AddOrbiter(name, orbit);
         Invalidate();
+        return id;
     }
     int Launch(std::string name, State state, double radius, double t, bool asteroid)
     {
@@ -89,6 +135,15 @@ class Network
 
     const auto& Sources() const { return sources; }
     const auto& Events() const { return events; }
+    struct EventRange
+    {
+        const Episode* first;
+        const Episode* last;
+        const Episode* begin() const { return first; }
+        const Episode* end() const { return last; }
+    };
+    EventRange EventsFrom(double time, const Ray* ray = nullptr) const;
+    bool HasStorm() const { return std::isfinite(lastStormEnd); }
     bool AutomaticEvents() const { return automatic; }
     double Horizon() const { return forecast.Horizon(); }
     void SetForecast(double duration, double step = 60)
@@ -101,7 +156,7 @@ class Network
     {
         return forecast.CanUse(*this, from, to, mode, rx, Phase::Receive);
     }
-    explicit Network(const std::string& date = "2027-03-01") : world(date)
+    explicit Network(unsigned startDay = 0) : world(startDay)
     {
         AddMode({1e6, 40, 100, 18, 8.4e9, 2e6, 1e-6, "Быстрый"});
         AddMode({64000, 12, 32, 8, 2.3e9, 2e5, 1e-6, "Экономичный"});
@@ -113,19 +168,20 @@ class Network
     const Station& Get(Address a) const;
     void Invalidate()
     {
-        dirty = true;
         forecast.Invalidate();
-        WakeJobs();
+        Changed();
     }
     void Refresh(double now)
     {
-        if (!(now >= 0 && now <= world.Limit())) throw std::out_of_range("Вне интервала модели");
+        if (!(now >= 0 && std::isfinite(now))) throw std::out_of_range("Вне интервала модели");
         SetTime(now);
-        UpdateTopology();
+        Topology();
     }
     bool Affects(const Source& source, Address a, double time, int mode = -1) const;
     bool Failed(Address a, double time, Hazard kind) const;
-    bool Online(Address a, double time) const;
+    Terminal Status(Address a, double time) const;
+    bool Online(Address a, double time) const { return Status(a, time) == Terminal::Ready; }
+    const DirectionReport& Describe(Address from, Address to) const;
     double Generation(Address a, double t) const { return PowerModel::Generation(*this, a, t); }
     double Charge(Address a, double energy, double start, double end, double load = 0, bool* ok = nullptr) const
     {

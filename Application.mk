@@ -12,20 +12,19 @@ APP = build/Solar System Network.app
 RES = $(APP)/Contents/Resources
 EXE = $(APP)/Contents/MacOS
 .NOTPARALLEL:
-.PHONY: gui run experiments compare regression verify smoke measurements
+.PHONY: gui run experiments compare regression verify smoke measurements benchmark
 
-gui: build/solar gui/assets/Info.plist gui/assets/DroidSans.ttf $(wildcard data/kernels/*)
-	mkdir -p "$(RES)/kernels" "$(EXE)"
+gui: build/solar gui/assets/Info.plist gui/assets/DroidSans.ttf
+	mkdir -p "$(RES)" "$(EXE)"
 	cp build/solar "$(EXE)/Solar System Network"
 	cp gui/assets/Info.plist "$(APP)/Contents/Info.plist"
 	cp gui/assets/DroidSans.ttf gui/assets/FONT-LICENSE.txt "$(RES)/"
-	cp data/kernels/* "$(RES)/kernels/"
 	codesign --force --sign - "$(APP)"
 
 run: gui
 	open "$(APP)"
 
-build/solar: $(UI_OBJ) $(VENDOR_OBJ) $(MODEL_OBJ) $(GLFW)/lib/libglfw3.a $(LIBS)
+build/solar: $(UI_OBJ) $(VENDOR_OBJ) $(MODEL_OBJ) $(GLFW)/lib/libglfw3.a
 	$(CXX) $(LDFLAGS) $^ $(UI_LIBS) -o "$@"
 
 build/model/%.o: %.cpp Makefile Application.mk
@@ -45,7 +44,7 @@ build/ui/vendor/%.o: $(IMGUI)/%.mm
 	$(CXX) -std=c++17 -O2 $(UI_FLAGS) -fobjc-arc -MMD -MP -c $< -o $@
 
 experiments: build/experiments
-build/experiments: experiments/main.cpp $(MODEL_OBJ) $(LIBS)
+build/experiments: experiments/main.cpp $(MODEL_OBJ)
 	$(CXX) $(CPPFLAGS) $(FLAGS) $^ -o $@
 compare: experiments
 	./build/experiments
@@ -53,13 +52,16 @@ measurements: | build
 	$(CXX) $(FLAGS) tests/Measurements.cpp -o build/measurements
 	./build/measurements
 regression: $(MODEL_OBJ) | build
-	$(CXX) $(CPPFLAGS) $(FLAGS) tests/Regression.cpp $(MODEL_OBJ) $(LIBS) -o build/regression
+	$(CXX) $(CPPFLAGS) $(FLAGS) tests/Regression.cpp $(MODEL_OBJ) -o build/regression
 	./build/regression
 smoke: $(MODEL_OBJ) $(VENDOR_OBJ) $(filter-out build/ui/gui/main.o build/ui/gui/Dialogs.o,$(UI_OBJ)) | build
-	$(CXX) $(CPPFLAGS) $(FLAGS) $(UI_FLAGS) tests/GuiSmoke.cpp $(filter-out build/ui/vendor/backends/%,$^) $(LIBS) -o build/smoke
+	$(CXX) $(CPPFLAGS) $(FLAGS) $(UI_FLAGS) tests/GuiSmoke.cpp $(filter-out build/ui/vendor/backends/%,$^) -o build/smoke
 	./build/smoke
 
+benchmark: smoke
+	./build/smoke --benchmark
+
 verify: run_tests measurements regression check smoke gui experiments
-	@for trial in 0 1 2 3; do ./build/experiments 17 42 2027-03-01 $$trial || exit 1; done
+	@for trial in 0 1 2 3; do ./build/experiments 17 42 0 $$trial || exit 1; done
 
 -include $(MODEL_OBJ:.o=.d) $(UI_OBJ:.o=.d) $(VENDOR_OBJ:.o=.d)
